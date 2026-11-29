@@ -33,12 +33,14 @@ from train.ppo import round_seconds
 
 # aim_map's spawn points per team (nav.MAP_SPAWNS, read from the map file); the human gets the team the AI is not on
 
-def client(width, height, sound, fullscreen=False, sens=3.0, rawinput=True, extra=(), port=27015):
+def client(width, height, sound, fullscreen=False, sens=3.0, rawinput=True, extra=(), port=27015, ex_interp=0.01):
     # -fullscreen switches the display to width x height (a 4:3 mode on a 16:9 screen is stretched by the monitor)
+    net_args = (["+cl_updaterate", "100", "+cl_cmdrate", "100", "+ex_interp", f"{ex_interp:g}"]
+                if ex_interp and ex_interp > 0 else [])
     args = ["./xash3d", "-game", "cstrike", "-fullscreen" if fullscreen else "-windowed", "-nohighdpi",
             "-width", str(width), "-height", str(height), *([] if sound else ["-nosound"]), "+name", "you",
-            "+cl_crosshair_size", "small", "+sensitivity", f"{sens:g}", "+m_rawinput", str(int(rawinput)), "+m_ignore", "0", *extra,
-            "+connect", f"127.0.0.1:{port}"]
+            "+cl_crosshair_size", "small", "+sensitivity", f"{sens:g}", "+m_rawinput", str(int(rawinput)), "+m_ignore", "0",
+            *net_args, *extra, "+connect", f"127.0.0.1:{port}"]
     return subprocess.Popen(args, cwd=DEFAULT_GAME_DIR, stdin=subprocess.DEVNULL,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
 
@@ -65,6 +67,8 @@ def main():
     ap.add_argument("--real", action="store_true", help="real duel from the map's own spawns instead of the aim arena")
     ap.add_argument("--temp", type=float, default=0.0, help="0 = the model's most likely move, as in the exams")
     ap.add_argument("--delay", type=float, default=0.0, help="AI reaction delay in seconds (trained mostly at 0)")
+    ap.add_argument("--ex-interp", type=float, default=0.01,
+                    help="interpolation delay in seconds (0 = game default; 0.01 sets 100 Hz rates + 10 ms interp for both AI and you)")
     ap.add_argument("--dist", type=float, default=1050.0)
     ap.add_argument("--offset", type=float, default=45.0)
     ap.add_argument("--offset-min", type=float, default=15.0)
@@ -74,7 +78,7 @@ def main():
     a = ap.parse_args()
     if a.client:
         client(a.width, a.height, not a.mute, fullscreen=a.fullscreen, sens=a.sens, rawinput=not a.no_rawinput,
-               extra=tuple(a.client_cmd.split()), port=a.port)
+               extra=tuple(a.client_cmd.split()), port=a.port, ex_interp=a.ex_interp)
         return
 
     snap = a.snapshot
@@ -83,7 +87,8 @@ def main():
     test_bot = int("".join(c for c in a.test_opp if c.isdigit()) or 0) if a.test_opp else None
     scn = dataclasses.replace(SCENARIOS["duel_aimmap" if a.real else "aim_aimmap"], human_team=a.model_side,
                               **(dict(bots=0) if test_bot is None else dict(bots=1, bot_difficulty=test_bot)))  # bots=0: you
-    env = CS16Env(scn, width=agent.res[0], height=agent.res[1], reaction_delay=a.delay)
+    env = CS16Env(scn, width=agent.res[0], height=agent.res[1], reaction_delay=a.delay,
+                  ex_interp=a.ex_interp if a.ex_interp > 0 else None)
     if test_bot is not None:
         env.duel_bot_mode = "normal"
     env.cfg.extra_args = ("+ip", "127.0.0.1", "-port", str(a.port))  # reachable from this machine only

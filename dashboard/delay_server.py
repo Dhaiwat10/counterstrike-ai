@@ -20,10 +20,12 @@ from datetime import datetime
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-# The training machine: DELAY_HOST=user@host, extra ssh options in DELAY_SSH_OPTS (e.g. "-o HostKeyAlias=name").
+# The training machine: DELAY_HOST=user@host, extra ssh options in DELAY_SSH_OPTS (e.g. "-o HostKeyAlias=name"),
+# remote folder in DELAY_DIR (default ~/code/cs2-ai/scratch/delay).
 SSH = ["ssh", *os.environ.get("DELAY_SSH_OPTS", "").split(), "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
        os.environ.get("DELAY_HOST", "trainer")]
-REMOTE = ("cd ~/code/cs2-ai/scratch/delay 2>/dev/null || { printf '@@@nodir\\n'; exit 0; }; "
+REMOTE_DIR = os.environ.get("DELAY_DIR", "~/code/cs2-ai/scratch/delay")
+REMOTE = (f"cd {REMOTE_DIR} 2>/dev/null || {{ printf '@@@nodir\\n'; exit 0; }}; "
           "for f in status.json results.jsonl; do printf '\\n@@@%s\\n' \"$f\"; cat \"$f\" 2>/dev/null; done; "
           "printf '\\n@@@progress.jsonl\\n'; tail -n 4000 progress.jsonl 2>/dev/null; "
           "printf '\\n@@@log.md\\n'; tail -n 60 log.md 2>/dev/null; exit 0")

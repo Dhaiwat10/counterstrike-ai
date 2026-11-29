@@ -33,8 +33,11 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from cs16env.env import PITCH_TABLE, YAW_TABLE
+from cs16env.env import PITCH_TABLE, PRIV_DIM, YAW_TABLE
 from cs16env.policy import HEADS, NVEC, Policy
+
+FWD_SIGN = np.array([0.0, 1.0, -1.0], dtype=np.float32)
+SIDE_SIGN = np.array([0.0, -1.0, 1.0], dtype=np.float32)
 
 IDLE = (NVEC[0] // 2, NVEC[1] // 2, 0, 0, 0, 0, 0, 0, 0)  # "no input" for every head
 # training-only labels per step: aux (3) + aux now (3) + teacher yaw bin, pitch bin, valid (3)
@@ -78,7 +81,30 @@ def game_sides(names, sides):
     return out
 
 
-def _worker(remote, scenario, seed, hw, fovea, knobs, rewards, res=(320, 240), prior_scale=0.0, team=""):
+def parse_duel_diff_mix(text):
+    """--duel-diff-mix "0,2,3,4": per-worker YaPB difficulties for duel games, dealt round-robin per side."""
+    vals = tuple(int(x) for x in str(text).split(",") if x.strip()) if text else ()
+    assert all(0 <= v <= 4 for v in vals), f"bad duel diff mix {vals}"
+    return vals
+
+
+def worker_duel_diffs(games, teams, diff_mix):
+    """Assign each duel worker a fixed YaPB difficulty from `diff_mix` round-robin per team side; None for non-duels."""
+    if not diff_mix:
+        return [None] * len(games)
+    from cs16env.scenarios import SCENARIOS
+    seen, out = {}, []
+    for name, tm in zip(games, teams):
+        if SCENARIOS[name].reset_round:
+            k = seen.get(tm, 0)
+            seen[tm] = k + 1
+            out.append(int(diff_mix[k % len(diff_mix)]))
+        else:
+            out.append(None)
+    return out
+
+
+def _worker(remote, scenario, seed, hw, fovea, knobs, rewards, res=(320, 240), prior_scale=0.0, team="", fixed_diff=None):
     import signal
     signal.signal(signal.SIGINT, signal.SIG_IGN)  # only the main process handles stop signals; it closes us via "close"
     import dataclasses
@@ -89,7 +115,8 @@ def _worker(remote, scenario, seed, hw, fovea, knobs, rewards, res=(320, 240), p
     scn = SCENARIOS[scenario]
     if team:  # --sides: this game's agent plays from that team's end (the bot gets the other team)
         scn = dataclasses.replace(scn, human_team=team)
-    env = CS16Env(scn, width=res[0], height=res[1], reaction_delay=knobs["delay"])
+    env = CS16Env(scn, width=res[0], height=res[1], reaction_delay=knobs["delay"],
+                  ex_interp=rewards.get("ex_interp"))
     side = env.scn.human_team
     if rewards.get("skin_change", 0.0) > 0:  # --skin-change: the enemy wears a random class of its team, changed now and then
         env.bot_skin, env.skin_change = "mixed", float(rewards["skin_change"])
@@ -121,8 +148,16 @@ def _worker(remote, scenario, seed, hw, fovea, knobs, rewards, res=(320, 240), p
     env.aim_shaping, env.bullet_cost, env.rw_dmg = rewards["aim_shaping"], rewards["bullet_cost"], rewards["damage"]
     env.shaping_gamma = rewards["gamma"]
     env.offtarget_cost, env.acquire_bonus = rewards.get("offtarget", 0.0), rewards.get("acquire", 0.0)
+    env.acquire_from_los = bool(rewards.get("acquire_from_los", False))
+    env.first_hit_bonus = float(rewards.get("first_hit_bonus", 0.0))
+    env.first_hit_window = float(rewards.get("first_hit_window", 1.0))
+    env.first_shot_bonus = float(rewards.get("first_shot_bonus", 0.0))
+    env.first_shot_window = float(rewards.get("first_shot_window", 0.8))
+    env.first_shot_deg = float(rewards.get("first_shot_deg", 3.0))
+    env.first_shot_speed = float(rewards.get("first_shot_speed", 100.0))
     env.fire_rule = rewards.get("fire_rule", "tap")
     env.hold_cost, env.hold_deg = rewards.get("hold_cost", 0.0), rewards.get("hold_deg", 1.5)
+    priv_on = bool(rewards.get("priv_critic", False))
 
     def set_knobs(k):
         if duel:  # real duel: one life each, the opponent always shoots back; 45 s rounds; arena knobs do not apply
@@ -161,6 +196,8 @@ def _worker(remote, scenario, seed, hw, fovea, knobs, rewards, res=(320, 240), p
             if d is not None:
                 env.set_reaction_delay(d)
             st = DUEL_STAGES[duel_stage_of(state["cur"], side)]
+            if fixed_diff is not None:
+                st = dict(st, diff=fixed_diff)
             camp = st["bot"] == "camp" or rng.random() < rewards.get("duel_camp_frac", 0.0)
             env.duel_bot_mode = "camp" if camp else st["bot"]
             # --open-switch-frac: share of duel rounds with THE SWITCH on (ease-in); drawn only when below 1
@@ -168,8 +205,10 @@ def _worker(remote, scenario, seed, hw, fovea, knobs, rewards, res=(320, 240), p
                 f = rewards.get("open_switch_frac", 1.0)
                 env.duel_open_switch = f >= 1.0 or rng.random() < f
                 state["switch"] = env.duel_open_switch
-            # --duel-hold-frac: this share of the scripted-peeker rounds uses the hold-spot opponent instead (same difficulty)
-            if not camp and st["bot"] == "peek" and rewards.get("duel_hold_frac", 0.0) > 0 and rng.random() < rewards["duel_hold_frac"]:
+            # --duel-roam-frac: untouched roaming YaPB bot at this worker's difficulty; else --duel-hold-frac hold-spot
+            if not camp and rewards.get("duel_roam_frac", 0.0) > 0 and rng.random() < rewards["duel_roam_frac"]:
+                env.duel_bot_mode = "normal"
+            elif not camp and st["bot"] == "peek" and rewards.get("duel_hold_frac", 0.0) > 0 and rng.random() < rewards["duel_hold_frac"]:
                 env.duel_bot_mode = "hold"
             state["camp"] = camp
             if camp and rewards.get("camp_stage_diff", False):
@@ -195,11 +234,11 @@ def _worker(remote, scenario, seed, hw, fovea, knobs, rewards, res=(320, 240), p
         d = pick_round_delay(rng, rewards.get("round_delays"))  # --round-delays: this round's reaction delay (kept by
         if d is not None:                                        # the --passive-frac branch below)
             env.set_reaction_delay(d)
-            # --passive-frac: a strafing bot that never shoots back, so long shots can be practised (never counted)
-            if rewards.get("passive_frac", 0.0) > 0 and rng.random() < rewards["passive_frac"]:
-                delay = env.delay_steps
-                set_knobs(dict(state["cur"], bot=1)); state["passive"] = True
-                env.delay_steps = delay
+        # --passive-frac: a strafing bot that never shoots back, so long shots can be practised (never counted)
+        if rewards.get("passive_frac", 0.0) > 0 and rng.random() < rewards["passive_frac"]:
+            delay = env.delay_steps
+            set_knobs(dict(state["cur"], bot=1)); state["passive"] = True
+            env.delay_steps = delay
 
     choose_round()
     obs, info = env.reset(seed=seed)
@@ -224,7 +263,7 @@ def _worker(remote, scenario, seed, hw, fovea, knobs, rewards, res=(320, 240), p
             out = np.concatenate([out, np.array([env.delay_steps], np.float32)])
         return out
 
-    remote.send((views(obs), labels(info)))
+    remote.send((views(obs), labels(info), info["priv"]) if priv_on else (views(obs), labels(info)))
     ep_ret = 0.0
     dstat = dict(los=False, fight=False, hp=100, n=0, past=0)  # real duel: did this round reach a fight; time past own line
     from cs16env.nav import MAP_SPAWNS as _SP
@@ -250,7 +289,9 @@ def _worker(remote, scenario, seed, hw, fovea, knobs, rewards, res=(320, 240), p
                 if term or trunc:
                     ep = dict(ret=ep_ret, kills=info["kills"], deaths=info["deaths"], damage=info["damage"],
                               time=info["time"], timeout=bool(trunc), dist=info["spawn_dist"], offset=info["spawn_offset"],
-                              acquire=info.get("acquire_time"), rehearsal=state["rehearsing"], delayed=state["delayed"],
+                              acquire=info.get("acquire_time"), first_hit=info.get("first_hit_time"),
+                              first_shot=info.get("first_shot_time"),
+                              rehearsal=state["rehearsing"], delayed=state["delayed"],
                               no_contest=info.get("no_contest", False), leashed=info.get("leashed", False),
                               passive=state["passive"], side=side, enemy_model=info.get("enemy_model"),
                               delay_ms=int(round(env.delay_steps * env.tick * env.repeat * 1000)))
@@ -262,10 +303,13 @@ def _worker(remote, scenario, seed, hw, fovea, knobs, rewards, res=(320, 240), p
                     dstat = dict(los=False, fight=False, hp=100, n=0, past=0)
                     ep_ret = 0.0
                     if trunc:
-                        final = views(obs)  # bootstrap V(final obs) on a time-limit cut
+                        final = (views(obs), info["priv"]) if priv_on else views(obs)  # bootstrap V(final obs) on a time-limit cut
                     choose_round()
                     obs, info = env.reset()
-                remote.send((views(obs), labels(info), r, bool(term), bool(trunc), final, ep))
+                if priv_on:
+                    remote.send((views(obs), labels(info), r, bool(term), bool(trunc), final, ep, info["priv"]))
+                else:
+                    remote.send((views(obs), labels(info), r, bool(term), bool(trunc), final, ep))
             elif cmd == "knobs":
                 state["cur"] = dict(data); state["pool"] = list(data.get("pool", []))  # takes effect from the next round
             elif cmd == "close":
@@ -276,16 +320,17 @@ def _worker(remote, scenario, seed, hw, fovea, knobs, rewards, res=(320, 240), p
 
 
 class VecEnv:
-    def __init__(self, n, scenario, hw, fovea, knobs, rewards, seed=0, res=(320, 240), prior_scale=0.0, sides=()):
+    def __init__(self, n, scenario, hw, fovea, knobs, rewards, seed=0, res=(320, 240), prior_scale=0.0, sides=(), diff_mix=()):
         ctx = mp.get_context("spawn")
         self.remotes, self.procs = [], []
         names = [x.strip() for x in scenario.split(",") if x.strip()]  # "a,b,c": the games are dealt round-robin over the maps
         games = [names[i % len(names)] for i in range(n)]
         self.teams = game_sides(games, list(sides))
+        self.diffs = worker_duel_diffs(games, self.teams, diff_mix)
         for i in range(n):
             a, b = ctx.Pipe()
             p = ctx.Process(target=_worker, args=(b, games[i], seed + i, hw, fovea, dict(knobs), rewards, tuple(res), prior_scale,
-                                                  self.teams[i]), daemon=True)
+                                                  self.teams[i], self.diffs[i]), daemon=True)
             p.start()
             self.remotes.append(a)
             self.procs.append(p)
@@ -344,11 +389,13 @@ class Collector:
     log-probabilities (the importance ratio is taken against the policy that actually acted).
     """
 
-    def __init__(self, venv, model, dev, T, mask, gamma, fovea, K, n_labels=N_LABELS):
+    def __init__(self, venv, model, dev, T, mask, gamma, fovea, K, n_labels=N_LABELS, move_hist=False, priv_dim=0):
         self.venv, self.model, self.dev, self.T, self.mask = venv, model, dev, T, mask
         self.gamma, self.fovea, self.K = gamma, bool(fovea), K
+        self.move_hist = bool(move_hist) and bool(K)
+        self.priv_dim = int(priv_dim)
         N = self.N = len(venv.remotes)
-        self.cur = [(x[0], x[1]) for x in venv.first]  # per game: (views, labels) of the frame it is waiting on
+        self.cur = [tuple(x) for x in venv.first]  # per game: (views, labels[, priv]) of the frame it is waiting on
         v0 = self.cur[0][0]
 
         def buf(shape=(), dtype=np.float32):
@@ -362,10 +409,16 @@ class Collector:
             self.b["FP"] = buf(v0[2].shape, np.uint8)
         if K:
             self.b["HIST"] = buf((3 * K,))
+        if self.move_hist:
+            self.b["MHIST"] = buf((2 * K,))
+        if self.priv_dim:
+            self.b["PRIV"] = buf((self.priv_dim,))
         self.h0 = np.zeros((2, N, model.hidden), np.float32)  # LSTM state at each game's segment start
         self.H = torch.zeros(1, N, model.hidden, device=dev)
         self.C = torch.zeros(1, N, model.hidden, device=dev)
         self.hist = np.zeros((N, 3 * K), np.float32)          # last K actions per game (most recent first)
+        if self.move_hist:
+            self.mhist = np.zeros((N, 2 * K), np.float32)     # last K move keys per game (most recent first)
         self.start = np.ones(N, np.float32)                    # 1 = the waiting frame opens a new round
         self.t = [0] * N                                        # write position in each game's segment
         self.ready, self.pending, self.boot = list(range(N)), set(), {}
@@ -400,14 +453,21 @@ class Collector:
         return out
 
     def _reply(self, i, rep, on_episode):
-        views, labels, r, term, trunc, final, ep = rep
+        if self.priv_dim:
+            views, labels, r, term, trunc, final, ep, priv = rep
+        else:
+            views, labels, r, term, trunc, final, ep = rep
         t = self.t[i]  # the step this reply completes
         self.b["R"][i, t] = r
         self.b["TERM"][i, t] = float(term or trunc)
         if final is not None:  # time-limit cut: gamma * V(final frame) is added to this reward at the next forward pass
-            self.boot[i] = (final, t)
+            if self.priv_dim:
+                final_views, final_priv = final
+                self.boot[i] = (final_views, t, final_priv)
+            else:
+                self.boot[i] = (final, t)
         self.start[i] = float(term or trunc)
-        self.cur[i] = (views, labels)
+        self.cur[i] = (views, labels, priv) if self.priv_dim else (views, labels)
         self.t[i] = t + 1
         self.pending.discard(i)
         self.ready.append(i)
@@ -438,9 +498,16 @@ class Collector:
             h, c = torch.cat([self.H[:, bb], h], 1), torch.cat([self.C[:, bb], c], 1)
         if self.K:
             hist_in = torch.from_numpy(np.concatenate([self.hist[boots], hist_reg]) if nb else hist_reg).to(dev)[:, None]
+        extra_kw = {}
+        if self.move_hist:
+            mhist_reg = self.mhist[idx] * keep_np[:, None]
+            extra_kw["mhist"] = torch.from_numpy(np.concatenate([self.mhist[boots], mhist_reg]) if nb else mhist_reg).to(dev)[:, None]
+        if self.priv_dim:
+            extra_kw["priv"] = torch.from_numpy(
+                np.stack([self.boot[i][2] for i in boots] + [self.cur[i][2] for i in idx])).to(dev)[:, None]
         with torch.no_grad():
             lg, v, (h2, c2) = self.model(stack(0)[:, None], (h, c), fovea=stack(1)[:, None] if self.fovea else None,
-                                         hist=hist_in)
+                                         hist=hist_in, **extra_kw)
             act, lp, _ = dist_stats(lg[nb:, 0], self.mask)
         self.H[:, ii], self.C[:, ii] = h2[:, nb:], c2[:, nb:]
         v_np, act_np, lp_np = v[:, 0].float().cpu().numpy(), act.cpu().numpy(), lp.float().cpu().numpy()
@@ -452,7 +519,8 @@ class Collector:
         if any(self.t[i] in (0, T) for i in idx):
             hp, cp = h_pre[0].cpu().numpy(), c_pre[0].cpu().numpy()
         for k, i in enumerate(boots):
-            final, t = self.boot.pop(i)
+            bt = self.boot.pop(i)
+            t = bt[1]
             b["R"][i, t] += self.gamma * v_np[k]
         for k, i in enumerate(idx):
             val, t = v_np[nb + k], self.t[i]
@@ -464,19 +532,24 @@ class Collector:
                 b["Vn"][i, t - 1] = val
             if t == 0:  # like the synchronous loop: the state before zeroing; S says whether to zero it
                 self.h0[0, i], self.h0[1, i] = hp[k], cp[k]
-            views, labels = self.cur[i]
+            views, labels = self.cur[i][0], self.cur[i][1]
             b["P"][i, t] = views[0]
             if self.fovea:
                 b["F"][i, t] = views[1]
             if "FP" in b:
                 b["FP"][i, t] = views[2]
             b["AUX"][i, t], b["S"][i, t] = labels, self.start[i]
+            if self.priv_dim:
+                b["PRIV"][i, t] = self.cur[i][2]
             b["A"][i, t], b["LP"][i, t], b["V"][i, t] = act_np[k], lp_np[k], val
             if self.K:
                 b["HIST"][i, t] = hist_reg[k]
                 a = act_np[k]
                 self.hist[i] = np.concatenate([[YAW_TABLE[a[0]] / 48.0, PITCH_TABLE[a[1]] / 16.0, float(a[4])],
                                                hist_reg[k][:-3]])
+                if self.move_hist:
+                    b["MHIST"][i, t] = mhist_reg[k]
+                    self.mhist[i] = np.concatenate([[FWD_SIGN[a[2]], SIDE_SIGN[a[3]]], mhist_reg[k][:-2]])
             self.venv.send(i, act_np[k])
             self.pending.add(i)
         self.serves += 1
@@ -561,6 +634,13 @@ def action_features(acts):
     return torch.stack([yaw, pitch, acts[..., 4].float()], -1)
 
 
+def move_features(acts):
+    """[..., 9] action indices -> [..., 2] (fwd in {0,+1,-1}, side in {0,-1,+1}) for the movement-history input."""
+    fwd = torch.as_tensor(FWD_SIGN, device=acts.device)[acts[..., 2]]
+    side = torch.as_tensor(SIDE_SIGN, device=acts.device)[acts[..., 3]]
+    return torch.stack([fwd, side], -1)
+
+
 def pub(knobs):
     """knobs without the (long) list of earlier stages used for rehearsal -- for logs and checkpoints."""
     return {k: v for k, v in knobs.items() if k != "pool"}
@@ -632,10 +712,11 @@ def dist_stats(logits, mask, actions=None):
     return torch.stack(acts, -1), torch.stack(logps, -1).sum(-1), E
 
 
-def seq_forward(model, frames, fov, state, starts, hist=None, want_loc=False, want_selfloc=False):
+def seq_forward(model, frames, fov, state, starts, hist=None, want_loc=False, want_selfloc=False,
+                mhist=None, priv=None):
     """Recompute over a [N, T] rollout; LSTM state zeroed where an episode starts (starts[n, t] = 1)."""
     N, T = frames.shape[:2]
-    z = model.encode(frames, fov, hist)  # [N, T, H] in one batch
+    z = model.encode(frames, fov, hist, mhist) if mhist is not None else model.encode(frames, fov, hist)  # [N, T, H] in one batch
     h, c = state
     outs = []
     # One LSTM call per span between steps where some row starts a round (the state is zeroed only there), instead of
@@ -650,17 +731,18 @@ def seq_forward(model, frames, fov, state, starts, hist=None, want_loc=False, wa
             o, (h, c) = model.lstm(z[:, t0:t1], (h, c))
             outs.append(o)
         o = torch.cat(outs, 1)
+        val = model.value_from(o, priv) if priv is not None else model.value(o).squeeze(-1)
         ax = model.aux(o)
         if hasattr(model, "aux_now"):
             ax = torch.cat([ax, model.aux_now(o)], -1)
         if want_loc:
-            return model.heads(o), model.value(o).squeeze(-1), ax, model.loc(o)
+            return model.heads(o), val, ax, model.loc(o)
         if want_selfloc:  # [..., :4] where am I, [..., 4] which end did I start from (if the model has that head)
             sl = model.selfloc(o)
             if hasattr(model, "startend"):
                 sl = torch.cat([sl, model.startend(o)], -1)
-            return model.heads(o), model.value(o).squeeze(-1), ax, sl
-        return model.heads(o), model.value(o).squeeze(-1), ax
+            return model.heads(o), val, ax, sl
+        return model.heads(o), val, ax
 
 
 def grow_state(saved, target):
@@ -676,7 +758,8 @@ def grow_state(saved, target):
     return out
 
 
-def build_resumed_policy(resume, act_hist=0, aux_now=0.0, loc=0.0, selfloc=0.0, startend=0.0):
+def build_resumed_policy(resume, act_hist=0, aux_now=0.0, loc=0.0, selfloc=0.0, startend=0.0,
+                         move_hist=False, priv_dim=0):
     """The policy for --resume: the saved weights, plus any NEW inputs/heads (--act-hist growth, --aux-now, ...) left at
     their zero initialisation, so the resumed policy acts exactly like the saved one until they learn
     (tests/test_resume_act_hist.py checks this on the real checkpoint)."""
@@ -684,11 +767,14 @@ def build_resumed_policy(resume, act_hist=0, aux_now=0.0, loc=0.0, selfloc=0.0, 
     hw, chans, fovea = tuple(ra["hw"]), tuple(ra["chans"]), int(ra["fovea"])
     k_old = int(ra.get("act_hist", 0))
     assert act_hist == 0 or act_hist >= k_old, "--act-hist can grow on resume (zero-padded), never shrink"
-    has = {p: any(k.startswith(p + ".") for k in resume["model"]) for p in ("aux_now", "loc", "selfloc", "startend")}
+    has = {p: any(k.startswith(p + ".") for k in resume["model"])
+           for p in ("aux_now", "loc", "selfloc", "startend", "move_in", "priv_val")}
+    use_priv = int(priv_dim) or (int(ra.get("priv_dim", 0)) if has["priv_val"] else 0)
     model = Policy(in_hw=hw, chans=chans, fovea=fovea, act_hist=act_hist or k_old, aux_now=bool(aux_now) or has["aux_now"],
-                   loc=bool(loc) or has["loc"], selfloc=bool(selfloc) or has["selfloc"], startend=bool(startend) or has["startend"])
+                   loc=bool(loc) or has["loc"], selfloc=bool(selfloc) or has["selfloc"], startend=bool(startend) or has["startend"],
+                   move_hist=bool(move_hist) or has["move_in"], priv_dim=use_priv)
     missing, unexpected = model.load_state_dict(grow_state(resume["model"], model.state_dict()), strict=False)
-    assert not unexpected and all(k.startswith(("act_in.", "aux_now.", "loc.", "selfloc.", "startend.")) for k in missing), (missing, unexpected)  # only new zero/aux inputs
+    assert not unexpected and all(k.startswith(("act_in.", "aux_now.", "loc.", "selfloc.", "startend.", "move_in.", "priv_val.")) for k in missing), (missing, unexpected)
     return model
 
 
@@ -903,22 +989,27 @@ def aux_loss(pred, label):
 
 
 # ---------------------------------------------------------------------------------- main
-def build_optimizer(model, lr, resume=None, hist_lr_mult=1.0):
+def build_optimizer(model, lr, resume=None, hist_lr_mult=1.0, priv_lr_mult=1.0):
     """Adam over the model; restores a resumed optimiser state and applies `lr` on top of it (the saved state carries its
-    old lr). Groups: "main", then the optional "hist" (--act-hist input) and "aux_now" (--aux-now head) groups, so
-    checkpoints saved with or without either resume cleanly. Saved per-parameter Adam moments are matched by group and
-    position; a moment smaller only in its last dim (history input grown) is zero-padded; anything that does not match
-    starts fresh (Adam re-estimates it within a few hundred steps)."""
+    old lr). Groups: "main", then optional "hist" (--act-hist), "aux_now" (--aux-now), "move_hist" (--move-hist),
+    and "priv_critic" (--priv-critic), so checkpoints saved with or without any of them resume cleanly. Saved
+    per-parameter Adam moments are matched by group and position; a moment smaller only in its last dim (history input
+    grown) is zero-padded; anything that does not match starts fresh (Adam re-estimates it within a few hundred steps)."""
     def grp(prefix):
         return [q for n, q in model.named_parameters() if n.startswith(prefix)]
     hist_params, now_params = grp("act_in."), grp("aux_now.")
-    main_params = [q for n, q in model.named_parameters() if not n.startswith(("act_in.", "aux_now."))]
+    move_params, priv_params = grp("move_in."), grp("priv_val.")
+    main_params = [q for n, q in model.named_parameters() if not n.startswith(("act_in.", "aux_now.", "move_in.", "priv_val."))]
     opt = torch.optim.Adam([dict(params=main_params, name="main")], lr=lr, eps=1e-5)
     mine = {"main": main_params}
     if hist_params:
         opt.add_param_group(dict(params=hist_params, name="hist")); mine["hist"] = hist_params
     if now_params:
         opt.add_param_group(dict(params=now_params, name="aux_now")); mine["aux_now"] = now_params
+    if move_params:
+        opt.add_param_group(dict(params=move_params, name="move_hist")); mine["move_hist"] = move_params
+    if priv_params:
+        opt.add_param_group(dict(params=priv_params, name="priv_critic")); mine["priv_critic"] = priv_params
     saved = resume.get("opt") if resume is not None else None
     if saved is not None:
         sgs = saved["param_groups"]
@@ -947,7 +1038,9 @@ def build_optimizer(model, lr, resume=None, hist_lr_mult=1.0):
                     restored += 1
         assert restored >= len(main_params) * 0.9, f"optimizer resume matched only {restored} parameters"
     for g in opt.param_groups:
-        g["lr"] = lr * (hist_lr_mult if g.get("name") == "hist" else 1.0)  # --hist-lr-mult: the action-history input learns faster
+        gn = g.get("name")
+        mult = hist_lr_mult if gn in ("hist", "move_hist") else priv_lr_mult if gn == "priv_critic" else 1.0
+        g["lr"] = lr * mult
     return opt
 
 
@@ -1281,6 +1374,29 @@ def main():
     ap.add_argument("--skin-change", type=float, default=0.0,
                     help="enemy player model: the bot wears a random one of its team's 4 classes, and before each round a new "
                          "one is drawn with this probability (re-adds the bot, ~0.5 s). 0 = off (YaPB's own pick at boot)")
+    # fast-reaction upgrades (all default off -> existing behaviour unchanged)
+    ap.add_argument("--ex-interp", type=float, default=0.0,
+                    help="engine interpolation delay in seconds (0 = game default; 0.01 sets 100 Hz rates + 10 ms interp)")
+    ap.add_argument("--acquire-from-los", action="store_true",
+                    help="real duels: anchor --acquire-bonus to first line-of-sight time instead of round start")
+    ap.add_argument("--first-hit-bonus", type=float, default=0.0,
+                    help="one-time bonus on first damage dealt in a round: bonus * max(0, 1 - t_since_los / window). 0 = off")
+    ap.add_argument("--first-hit-window", type=float, default=1.0, help="decay window (s) for --first-hit-bonus")
+    ap.add_argument("--first-shot-bonus", type=float, default=0.0,
+                    help="one-time bonus on first accurate (LoS, <deg, <speed) shot: bonus * max(0, 1 - max(0, dt-delay)/window). 0 = off")
+    ap.add_argument("--first-shot-window", type=float, default=0.8, help="decay window (s) after delay for --first-shot-bonus")
+    ap.add_argument("--first-shot-deg", type=float, default=3.0, help="max aim error (deg) for --first-shot-bonus")
+    ap.add_argument("--first-shot-speed", type=float, default=100.0, help="max horizontal speed (u/s) for --first-shot-bonus")
+    ap.add_argument("--move-hist", action="store_true",
+                    help="feed own last K movement keys (fwd, side) to a zero-init input alongside --act-hist")
+    ap.add_argument("--priv-critic", action="store_true",
+                    help="training-only asymmetric Critic residual over 16-d true game state (never seen by Actor)")
+    ap.add_argument("--priv-lr-mult", type=float, default=3.0,
+                    help="learning-rate multiplier for the privileged critic head (--priv-critic)")
+    ap.add_argument("--duel-roam-frac", type=float, default=0.0,
+                    help="real duels: share of rounds played against an untouched roaming YaPB bot (mode 'normal'). 0 = off")
+    ap.add_argument("--duel-diff-mix", default="",
+                    help="real duels: comma list of YaPB difficulties dealt round-robin per side across duel workers, e.g. 0,2,3,4")
     a = ap.parse_args()
     assert (a.teacher_near_mult == 1.0 and a.teacher_fire_coef == 0) or (a.teacher_soft and a.teacher_coef > 0), \
         "--teacher-near-mult / --teacher-fire-coef need --teacher-soft and --teacher-coef > 0"
@@ -1321,13 +1437,15 @@ def main():
         hw, chans, fovea = (120, 160), (32, 64, 64), a.fovea
         model = Policy(in_hw=hw, chans=chans, fovea=fovea)
     resume = torch.load(a.resume, map_location="cpu") if a.resume else None
+    priv_dim = PRIV_DIM if a.priv_critic else 0
     if resume is not None:
         ra = resume["args"]
         hw, chans, fovea = tuple(ra["hw"]), tuple(ra["chans"]), int(ra["fovea"])
-        model = build_resumed_policy(resume, a.act_hist, a.aux_now, a.loc, a.selfloc, a.startend)
-    elif a.act_hist or a.aux_now or a.loc or a.selfloc:
+        model = build_resumed_policy(resume, a.act_hist, a.aux_now, a.loc, a.selfloc, a.startend,
+                                     move_hist=a.move_hist, priv_dim=priv_dim)
+    elif a.act_hist or a.aux_now or a.loc or a.selfloc or a.move_hist or priv_dim:
         model = Policy(in_hw=hw, chans=chans, fovea=fovea, act_hist=a.act_hist, aux_now=bool(a.aux_now), loc=bool(a.loc),
-                       selfloc=bool(a.selfloc), startend=bool(a.startend))
+                       selfloc=bool(a.selfloc), startend=bool(a.startend), move_hist=a.move_hist, priv_dim=priv_dim)
         if a.init:
             model.load_state_dict({k: v.float() if v.is_floating_point() else v for k, v in ck["model"].items()}, strict=False)
     K = model.act_hist
@@ -1347,6 +1465,7 @@ def main():
     else:
         res = (320, 240)
     model_args = dict(hw=list(hw), chans=list(chans), fovea=fovea, active_heads=heads, res=list(res), act_hist=K,
+                      move_hist=bool(model.move_hist), priv_dim=int(model.priv_dim),
                       loc=hasattr(model, "loc"), selfloc=hasattr(model, "selfloc"), startend=hasattr(model, "startend"))
     prior = None
     kl_idx = [HEADS.index(h.strip()) for h in a.kl_heads.split(",") if h.strip()]
@@ -1363,11 +1482,12 @@ def main():
         prior_scale = res[0] / prior_res[0] if fovea else 0.0  # >1: the prior gets its own, wider fovea crop
     else:
         prior_scale = 0.0
-    opt = build_optimizer(model, a.lr, resume, hist_lr_mult=a.hist_lr_mult)
+    opt = build_optimizer(model, a.lr, resume, hist_lr_mult=a.hist_lr_mult, priv_lr_mult=a.priv_lr_mult)
     warm_params = list(model.value.parameters()) + list(model.aux.parameters()) + \
         (list(model.aux_now.parameters()) if hasattr(model, "aux_now") else []) + \
         (list(model.selfloc.parameters()) if hasattr(model, "selfloc") else []) + \
-        (list(model.startend.parameters()) if hasattr(model, "startend") else [])
+        (list(model.startend.parameters()) if hasattr(model, "startend") else []) + \
+        (list(model.priv_val.parameters()) if hasattr(model, "priv_val") else [])
     wopt = torch.optim.Adam(warm_params, lr=1e-3)
 
     stages = curriculum_stages(delay_ramp=a.delay_ramp or None)
@@ -1443,6 +1563,23 @@ def main():
         rewards["arena_hold_frac"] = a.arena_hold_frac
     if a.nav_goal != "side":
         rewards["nav_goal"] = a.nav_goal
+    if a.ex_interp > 0:
+        rewards["ex_interp"] = a.ex_interp
+    if a.acquire_from_los:
+        rewards["acquire_from_los"] = True
+    if a.first_hit_bonus:
+        rewards["first_hit_bonus"] = a.first_hit_bonus
+        rewards["first_hit_window"] = a.first_hit_window
+    if a.first_shot_bonus:
+        rewards["first_shot_bonus"] = a.first_shot_bonus
+        rewards["first_shot_window"] = a.first_shot_window
+        rewards["first_shot_deg"] = a.first_shot_deg
+        rewards["first_shot_speed"] = a.first_shot_speed
+    if a.priv_critic:
+        rewards["priv_critic"] = True
+    if a.duel_roam_frac > 0:
+        rewards["duel_roam_frac"] = a.duel_roam_frac
+    diff_mix = parse_duel_diff_mix(a.duel_diff_mix)
     sides = [x.strip() for x in a.sides.split(",") if x.strip()]
     assert all(x in ("T", "CT") for x in sides), "--sides takes T and/or CT"
     duel_stage = a.duel_stage0 or (int(resume.get("duel_stage", 1)) if resume is not None else 1)
@@ -1465,7 +1602,7 @@ def main():
     venv = None
     if a.collect != "remote":
         venv = VecEnv(a.envs, a.scenario, hw, fovea, knobs, rewards, seed=a.seed * 100, res=res,
-                      prior_scale=prior_scale if prior_scale != 1.0 else 0.0, sides=sides)
+                      prior_scale=prior_scale if prior_scale != 1.0 else 0.0, sides=sides, diff_mix=diff_mix)
     N, T = a.envs, a.rollout
 
     def to_dev(views_list):
@@ -1482,9 +1619,11 @@ def main():
         cur_p, cur_f = to_dev([x[0] for x in venv.first])
         cur_fp = to_dev_prior([x[0] for x in venv.first])
         cur_aux = torch.from_numpy(np.stack([x[1] for x in venv.first])).to(dev)
+        cur_priv = torch.from_numpy(np.stack([x[2] for x in venv.first])).to(dev) if priv_dim else None
     state = model.initial_state(N, dev)
     start_flag = torch.ones(N, device=dev)
     hist = torch.zeros(N, 3 * K, device=dev) if K else None  # last K actions per env (most recent first)
+    mhist = torch.zeros(N, 2 * K, device=dev) if model.move_hist else None
 
     eps = collections.deque(maxlen=a.cur_window)
     far = collections.deque(maxlen=a.cur_window)  # distance stages: engagements in the newest band
@@ -1526,6 +1665,8 @@ def main():
         if a.round_delays:  # one line per round, so a supervisor can keep its own windows across trainer restarts
             ep_log.write(json.dumps(dict(u=update, duel=bool(e.get("duel")), camp=bool(e.get("camp")), side=e.get("side"),
                                          delay_ms=e.get("delay_ms", 0), win=bool(e["kills"] > 0), opp=e.get("opp"),
+                                         diff=e.get("diff"), first_hit=e.get("first_hit"),
+                                         first_shot=e.get("first_shot"),
                                          switch=bool(e.get("switch")), passive=bool(e.get("passive")),
                                          no_contest=bool(e.get("no_contest")))) + "\n")
             ep_log.flush()
@@ -1536,7 +1677,7 @@ def main():
             st = DUEL_STAGES[dstages[sd]]
             if e["camp"]:
                 duel_camp[sd].append(e)
-            elif e["diff"] == st["diff"]:
+            elif bool(diff_mix) or e["diff"] == st["diff"]:
                 duel_norm[sd].append(e)
             if (st["bot"] == "camp") == bool(e["camp"]):
                 duel_new[sd] += 1
@@ -1577,10 +1718,12 @@ def main():
         import copy
         adev = torch.device(a.overlap_actor_device)
         actor = copy.deepcopy(model).to(adev).eval()
-        collector = Collector(venv, actor, adev, T, mask, a.gamma, fovea, K, n_labels)
+        collector = Collector(venv, actor, adev, T, mask, a.gamma, fovea, K, n_labels,
+                              move_hist=model.move_hist, priv_dim=priv_dim)
         overlap = OverlapCollector(collector, actor, model)
     else:
-        collector = Collector(venv, model, dev, T, mask, a.gamma, fovea, K, n_labels) if a.collect == "async" else None
+        collector = Collector(venv, model, dev, T, mask, a.gamma, fovea, K, n_labels,
+                              move_hist=model.move_hist, priv_dim=priv_dim) if a.collect == "async" else None
     remote = None
     if a.collect == "remote":  # everything an actor needs to build the same games and model; weights follow every update
         from train.remote import RemoteCollector
@@ -1620,14 +1763,17 @@ def main():
                     ro = {k: (v.to(dev) if torch.is_tensor(v) else v) for k, v in ro_cpu.items() if k != "h0"}
                     ro["h0"] = tuple(x.to(dev) for x in ro_cpu["h0"])
                 P, Fv, FvP, AUX, HIST = ro["P"], ro.get("F"), ro.get("FP"), ro["AUX"], ro.get("HIST")
+                MHIST, PRIV = ro.get("MHIST"), ro.get("PRIV")
                 A, LP, V, V_next, R, TERM, S = ro["A"], ro["LP"], ro["V"], ro["Vn"], ro["R"], ro["TERM"], ro["S"]
                 h0, serve_batch = ro["h0"], ro["batch"]
             else:
                 P = torch.zeros((N, T, *cur_p.shape[1:]), dtype=torch.uint8, device=dev)
                 Fv = torch.zeros((N, T, *cur_f.shape[1:]), dtype=torch.uint8, device=dev) if fovea else None
                 FvP = torch.zeros((N, T, *cur_fp.shape[1:]), dtype=torch.uint8, device=dev) if cur_fp is not None else None
-                AUX = torch.zeros((N, T, N_LABELS), device=dev)  # training-only labels, see N_LABELS
+                AUX = torch.zeros((N, T, n_labels), device=dev)  # training-only labels, see N_LABELS
                 HIST = torch.zeros((N, T, 3 * K), device=dev) if K else None
+                MHIST = torch.zeros((N, T, 2 * K), device=dev) if model.move_hist else None
+                PRIV = torch.zeros((N, T, priv_dim), device=dev) if priv_dim else None
                 A = torch.zeros((N, T, len(NVEC)), dtype=torch.long, device=dev)
                 LP = torch.zeros((N, T), device=dev)
                 V = torch.zeros((N, T), device=dev)
@@ -1643,34 +1789,47 @@ def main():
                     if FvP is not None:
                         FvP[:, t] = cur_fp
                     AUX[:, t] = cur_aux
+                    if priv_dim:
+                        PRIV[:, t] = cur_priv
                     S[:, t] = start_flag
                     keep = (1.0 - start_flag).view(1, N, 1)
                     state = (state[0] * keep, state[1] * keep)
                     if K:
                         hist = hist * (1.0 - start_flag).view(N, 1)  # a new round starts with an empty history
                         HIST[:, t] = hist
+                        if model.move_hist:
+                            mhist = mhist * (1.0 - start_flag).view(N, 1)
+                            MHIST[:, t] = mhist
                     with torch.no_grad():
                         lg, v, state = model(cur_p[:, None], state, fovea=cur_f[:, None] if fovea else None,
-                                             hist=hist[:, None] if K else None)
+                                             hist=hist[:, None] if K else None,
+                                             mhist=mhist[:, None] if model.move_hist else None,
+                                             priv=cur_priv[:, None] if priv_dim else None)
                         act, lp, _ = dist_stats(lg[:, 0], mask)
                     A[:, t], LP[:, t], V[:, t] = act, lp, v[:, 0]
                     if K:
                         hist = torch.cat([action_features(act), hist[:, :-3]], 1)
+                        if model.move_hist:
+                            mhist = torch.cat([move_features(act), mhist[:, :-2]], 1)
                     res = venv.step(act.cpu().numpy())
                     cur_p, cur_f = to_dev([x[0] for x in res])
                     cur_fp = to_dev_prior([x[0] for x in res])
                     cur_aux = torch.from_numpy(np.stack([x[1] for x in res])).to(dev)
+                    if priv_dim:
+                        cur_priv = torch.from_numpy(np.stack([x[7] for x in res])).to(dev)
                     R[:, t] = torch.tensor([x[2] for x in res], device=dev)
                     term = torch.tensor([float(x[3]) for x in res], device=dev)
                     trunc = torch.tensor([float(x[4]) for x in res], device=dev)
                     # time-limit cut: fold gamma * V(final obs) into the reward (final obs is one LSTM step on)
                     cut = [n for n, x in enumerate(res) if x[5] is not None]
                     if cut:
-                        fp, ff = to_dev([res[n][5] for n in cut])  # (a 3rd, prior-only view is ignored here)
+                        fp, ff = to_dev([res[n][5][0] if priv_dim else res[n][5] for n in cut])  # (a 3rd, prior-only view is ignored here)
+                        fpriv = torch.from_numpy(np.stack([res[n][5][1] for n in cut])).to(dev)[:, None] if priv_dim else None
                         j = torch.as_tensor(cut, device=dev)
                         with torch.no_grad():
                             _, vf, _ = model(fp[:, None], (state[0][:, j], state[1][:, j]),
-                                             fovea=ff[:, None] if fovea else None, hist=hist[j][:, None] if K else None)
+                                             fovea=ff[:, None] if fovea else None, hist=hist[j][:, None] if K else None,
+                                             mhist=mhist[j][:, None] if model.move_hist else None, priv=fpriv)
                         R[j, t] += a.gamma * vf[:, 0]
                     TERM[:, t] = torch.clamp(term + trunc, max=1.0)
                     start_flag = TERM[:, t].clone()
@@ -1681,7 +1840,9 @@ def main():
                     keep = (1.0 - start_flag).view(1, N, 1)
                     _, vlast, _ = model(cur_p[:, None], (state[0] * keep, state[1] * keep),
                                         fovea=cur_f[:, None] if fovea else None,
-                                        hist=(hist * (1.0 - start_flag).view(N, 1))[:, None] if K else None)
+                                        hist=(hist * (1.0 - start_flag).view(N, 1))[:, None] if K else None,
+                                        mhist=(mhist * (1.0 - start_flag).view(N, 1))[:, None] if model.move_hist else None,
+                                        priv=cur_priv[:, None] if priv_dim else None)
                 V_next[:, :-1] = V[:, 1:]
                 V_next[:, -1] = vlast[:, 0]
             t_roll = time.time() - tr
@@ -1722,7 +1883,9 @@ def main():
                     j = torch.as_tensor(idx[s0:s0 + mb], device=dev)
                     with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=dev.type != "cpu"):
                         fw = seq_forward(model, P[j], Fv[j] if fovea else None, (h0[0][:, j], h0[1][:, j]), S[j],
-                                         HIST[j] if K else None, want_loc=a.loc > 0, want_selfloc=a.selfloc > 0)
+                                         HIST[j] if K else None, want_loc=a.loc > 0, want_selfloc=a.selfloc > 0,
+                                         mhist=MHIST[j] if MHIST is not None else None,
+                                         priv=PRIV[j] if PRIV is not None else None)
                     lg, v, ax = fw[:3]
                     sl_loss = None
                     if a.selfloc > 0:
@@ -1876,6 +2039,8 @@ def main():
                 if not q:
                     return {}
                 q = list(q)
+                fh = [e["first_hit"] for e in q if e.get("first_hit") is not None]
+                fs = [e["first_shot"] for e in q if e.get("first_shot") is not None]
                 return {f"{pre}_win": float(np.mean([e["kills"] > 0 for e in q])),
                         f"{pre}_death": float(np.mean([e["deaths"] > 0 for e in q])),
                         f"{pre}_fight": float(np.mean([e["fight"] for e in q])),
@@ -1883,6 +2048,10 @@ def main():
                         f"{pre}_past": float(np.mean([e.get("past", 0.0) for e in q])),
                         f"{pre}_timeout": float(np.mean([bool(e.get("timeout")) for e in q])),
                         f"{pre}_golook": float(np.mean([bool(e.get("go_look")) for e in q])),
+                        f"{pre}_first_hit_s": float(np.median(fh)) if fh else None,
+                        f"{pre}_first_shot_s": float(np.median(fs)) if fs else None,
+                        f"{pre}_roam_win": (float(np.mean([e["kills"] > 0 for e in q if e.get("opp") == "normal"]))
+                                            if any(e.get("opp") == "normal" for e in q) else None),
                         f"{pre}_hold_win": (float(np.mean([e["kills"] > 0 for e in q if e.get("opp") == "hold"]))
                                             if any(e.get("opp") == "hold" for e in q) else None),
                         f"{pre}_sw_win": (float(np.mean([e["kills"] > 0 for e in q if e.get("switch")]))

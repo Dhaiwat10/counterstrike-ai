@@ -40,6 +40,7 @@ YAW_TABLE = np.concatenate([-YAW_BINS[:0:-1], YAW_BINS])      # 21 symmetric bin
 PITCH_TABLE = np.concatenate([-PITCH_BINS[:0:-1], PITCH_BINS])  # 11 symmetric bins
 WALK_SCALE = 0.52
 RUN_SPEED = 250.0  # CS maxspeed with rifles is <= 250; engine clamps to weapon speed
+PRIV_DIM = 16      # training-only privileged Critic vector size (see CS16Env._priv_state)
 
 
 def pockets_path(arena: str):
@@ -71,6 +72,7 @@ class CS16Env(gym.Env):
         damage_reward: float = 0.01,
         hidden: bool = True,
         engine_log: bool = False,
+        ex_interp: float | None = None,
     ):
         super().__init__()
         self.scn = SCENARIOS[scenario] if isinstance(scenario, str) else scenario
@@ -81,6 +83,7 @@ class CS16Env(gym.Env):
         self.delay_steps = int(round(reaction_delay / (tick * action_repeat)))
         self.max_turn_per_tick = max_turn_rate * tick
         self.rw_kill, self.rw_death, self.rw_dmg = kill_reward, death_penalty, damage_reward
+        self.ex_interp = ex_interp
 
         self.observation_space = gym.spaces.Box(0, 255, (height, width, 3), np.uint8)
         self.action_space = gym.spaces.MultiDiscrete([len(YAW_TABLE), len(PITCH_TABLE), 3, 3, 2, 2, 2, 2, 2])
@@ -111,7 +114,17 @@ class CS16Env(gym.Env):
         self.acquire_bonus = 0.0
         self.acquire_deg = 3.0
         self.acquire_window = 1.0
+        self.acquire_from_los = False
+        self.first_hit_bonus = 0.0
+        self.first_hit_window = 1.0
+        self.first_shot_bonus = 0.0
+        self.first_shot_window = 0.8
+        self.first_shot_deg = 3.0
+        self.first_shot_speed = 100.0
         self._acquired_t = None
+        self._first_los_t = None
+        self._first_hit_t = None
+        self._first_shot_t = None
         # arena: end the round as a NO-CONTEST if the bot stays out of line of sight this long (a free-roaming bot
         # walking behind a wall makes the round unwinnable); 0 = off
         self.no_contest_after = 0.0
@@ -377,8 +390,12 @@ class CS16Env(gym.Env):
         b.command("cl_crosshair_size large; cl_crosshair_translucent 0; cl_crosshair_color \"50 250 50\"; crosshair 1")
         for c in self.scn.setup_commands():
             b.command(c)
+        if self.ex_interp is not None:
+            b.command(f"sv_maxupdaterate 100; cl_updaterate 100; cl_cmdrate 100; ex_interp {self.ex_interp:g}")
         b.command(f"map {self.scn.map}")
         b.wait_until(lambda s: s.in_game and s.playernum >= 0, max_steps=100000)
+        if self.ex_interp is not None:
+            b.command(f"sv_maxupdaterate 100; cl_updaterate 100; cl_cmdrate 100; ex_interp {self.ex_interp:g}")
         # settle: bots connect, everyone spawns
         b.wait_until(lambda s: self._me(s).alive and self._bots_ready(s), max_steps=3000)
         if "mp_weapons_allow_map_placed 0" in self.scn.server_cmds:
@@ -485,6 +502,9 @@ class CS16Env(gym.Env):
         self._since_shot = 99
         self._burst = 0
         self._acquired_t = None
+        self._first_los_t = None
+        self._first_hit_t = None
+        self._first_shot_t = None
         self._hidden_steps = 0
         self._step_los = False
         self._search_sign = 0
@@ -586,6 +606,8 @@ class CS16Env(gym.Env):
         if los_traces:
             los_now = bool(self._me(s).alive and not self._others_dead(s) and (s.aux[7] >= 0.999 or s.aux[6] >= 0.999))
             self._step_los = los_now
+            if los_now and self._first_los_t is None:
+                self._first_los_t = s.time
             if not terminated:
                 self._camp_tick(s, los_now)
                 self._go_look_tick(s, los_now)
@@ -601,10 +623,24 @@ class CS16Env(gym.Env):
         if e1 is not None:
             if self.offtarget_cost:
                 reward -= self.offtarget_cost * min(e1, 45.0)
-            if self._acquired_t is None and e1 < self.acquire_deg:
-                self._acquired_t = s.time - self._ep_start
+            t_ref = self._first_los_t if (self.acquire_from_los and self.aim_terms_los_only) else self._ep_start
+            if t_ref is not None and self._acquired_t is None and e1 < self.acquire_deg:
+                self._acquired_t = max(0.0, s.time - t_ref)
                 if self.acquire_bonus:
                     reward += self.acquire_bonus * max(0.0, 1.0 - self._acquired_t / self.acquire_window)
+            if (self._first_shot_t is None and a[4] and e1 < self.first_shot_deg
+                    and math.hypot(*s.velocity[:2]) < self.first_shot_speed):
+                t_ref_sh = self._first_los_t if (self.aim_terms_los_only and self._first_los_t is not None) else self._ep_start
+                self._first_shot_t = max(0.0, s.time - t_ref_sh)
+                if self.first_shot_bonus:
+                    delay_s = self.delay_steps * self.tick * self.repeat
+                    dt_react = max(0.0, self._first_shot_t - delay_s)
+                    reward += self.first_shot_bonus * max(0.0, 1.0 - dt_react / self.first_shot_window)
+        if self._first_hit_t is None and self._damage > 0:
+            t_ref_hit = self._first_los_t if (self.aim_terms_los_only and self._first_los_t is not None) else self._ep_start
+            self._first_hit_t = max(0.0, s.time - t_ref_hit)
+            if self.first_hit_bonus:
+                reward += self.first_hit_bonus * max(0.0, 1.0 - self._first_hit_t / self.first_hit_window)
         if a[4] and self.bullet_cost:
             reward -= self.bullet_cost
         self._since_shot = 0 if a[4] else self._since_shot + 1
@@ -1374,7 +1410,7 @@ class CS16Env(gym.Env):
 
     def _snapshot(self, s):
         me = s.playernum
-        tgt, err = self._aim_error(s) if (self.aim_shaping or self.offtarget_cost or self.acquire_bonus or self.hold_cost) else (None, None)
+        tgt, err = self._aim_error(s) if (self.aim_shaping or self.offtarget_cost or self.acquire_bonus or self.hold_cost or self.first_shot_bonus) else (None, None)
         return {
             "aim": (tgt, err),
             "frags": self._me(s).frags,
@@ -1407,6 +1443,53 @@ class CS16Env(gym.Env):
             r -= self.hurt_penalty * max(0, prev["myhp"] - max(cur["myhp"], 0))
         return r, died, killed
 
+    def _priv_state(self, s):
+        """Training-only 16-d privileged state vector for the asymmetric Critic (never observed by the Actor)."""
+        from .nav import MAP_SPAWNS
+        me = self._me(s)
+        tgt = self._aux_label(s, with_dist=True)  # (dy, dp, in_view, dist)
+        ehp = 0.0
+        if me.alive:
+            mo = np.array(me.origin, np.float64)
+            best_d = 1e18
+            for k, p in enumerate(s.players):
+                if k != s.playernum and p.connected and p.alive:
+                    d = float(np.linalg.norm(np.array(p.origin, np.float64) - mo))
+                    if d < best_d:
+                        best_d, ehp = d, float(p.health) / 100.0
+        has_los = self.nav is not None or self._camp is not None or self.aim_terms_los_only
+        los_val = float(getattr(self, "_step_los", False)) if has_los else float(tgt[2])
+        yr = math.radians(float(s.viewangles[1]))
+        cy, sy = math.cos(yr), math.sin(yr)
+        vx, vy = float(s.velocity[0]), float(s.velocity[1])
+        v_fwd = (vx * cy + vy * sy) / 250.0
+        v_right = (vx * sy - vy * cy) / 250.0
+        spd = math.hypot(vx, vy) / 250.0
+        ep_t = float(s.time) - float(getattr(self, "_ep_start", s.time))
+        t_rem = max(0.0, min(1.0, 1.0 - ep_t / max(1e-3, float(self.episode_seconds))))
+        L = MAP_SPAWNS.get(self.scn.map, {}).get(self.scn.human_team)
+        adv = (float(me.origin[1]) - L["line_y"]) * L["toward"] / 500.0 if (L is not None and me.alive) else 0.0
+        flos = getattr(self, "_first_los_t", None)
+        since_los = min(1.0, max(0.0, (float(s.time) - float(flos)) / 2.0)) if flos is not None else -1.0
+        return np.array([
+            float(np.clip(tgt[0] / 45.0, -2.0, 2.0)),
+            float(np.clip(tgt[1] / 30.0, -2.0, 2.0)),
+            float(tgt[2]),
+            los_val,
+            float(np.clip(tgt[3] / 1500.0, 0.0, 2.0)),
+            float(np.clip(float(me.health) / 100.0, 0.0, 1.5)),
+            float(np.clip(ehp, 0.0, 1.5)),
+            float(np.clip(v_fwd, -2.0, 2.0)),
+            float(np.clip(v_right, -2.0, 2.0)),
+            float(np.clip(spd, 0.0, 2.0)),
+            t_rem,
+            float(self.delay_steps) / 5.0,
+            float(np.clip(adv, -2.0, 2.0)),
+            1.0 if self.scn.human_team == "T" else -1.0,
+            1.0 if self.scn.reset_round else 0.0,
+            since_los,
+        ], dtype=np.float32)
+
     def _info(self, s):
         me = self._me(s)
         ext = self._aux_ext(s)
@@ -1433,6 +1516,9 @@ class CS16Env(gym.Env):
             "go_look": bool(getattr(self, "_go_look", False)),
             "pocket_vis": self._pocket_vis,
             "acquire_time": self._acquired_t,
+            "first_hit_time": self._first_hit_t,
+            "first_shot_time": self._first_shot_t,
+            "priv": self._priv_state(s),
             "aux": self._aux_queue[0][:3].copy() if getattr(self, "_aux_queue", None) else np.zeros(3, np.float32),
             "aux_ext": ext,
             "los": bool(getattr(self, "_step_los", False)),

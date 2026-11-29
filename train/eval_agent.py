@@ -34,9 +34,12 @@ class TorchAgent:
         self.fovea = int(a.get("fovea", 0))
         self.res = tuple(a.get("res", (320, 240)))  # render resolution this policy was trained at
         self.K = int(a.get("act_hist", 0))  # policies trained with --act-hist see their own last K actions
-        self.model = Policy(in_hw=self.hw, chans=tuple(a["chans"]), fovea=self.fovea, act_hist=self.K).to(self.dev).eval()
+        self.move_hist = bool(a.get("move_hist", False)) or any(k.startswith("move_in.") for k in ck["model"])
+        # Note: priv_dim is intentionally never passed here — priv_val is training-only and never exists at eval/play.
+        self.model = Policy(in_hw=self.hw, chans=tuple(a["chans"]), fovea=self.fovea, act_hist=self.K,
+                            move_hist=self.move_hist).to(self.dev).eval()
         self.model.load_state_dict({k: v.float() if v.is_floating_point() else v for k, v in ck["model"].items()},
-                                   strict=False)  # imitation checkpoints have no aux head (unused when acting)
+                                   strict=False)  # ignore training-only heads (aux, priv_val, etc.)
         active = a.get("active_heads")
         self.mask = [h in active for h in HEADS] if active else [True] * len(HEADS)
         self.temp = temperature
@@ -46,10 +49,13 @@ class TorchAgent:
         assert decode in ("argmax", "median")
         self.decode = decode
         self.state = None
+        self.hist = None
+        self.mhist = None
 
     def reset(self):
         self.state = None
         self.hist = torch.zeros(1, 1, 3 * self.K, device=self.dev) if self.K else None
+        self.mhist = torch.zeros(1, 1, 2 * self.K, device=self.dev) if (self.K and self.move_hist) else None
 
     def logits(self, obs: np.ndarray) -> torch.Tensor:
         """One decision step: logits for this observation (advances the LSTM state)."""
@@ -58,15 +64,19 @@ class TorchAgent:
         fv = torch.from_numpy(f).to(self.dev)[None, None] if f is not None else None
         if self.K and self.hist is None:
             self.reset()
-        lg, _, self.state = self.model(x, self.state, fovea=fv, hist=self.hist)
+        lg, _, self.state = self.model(x, self.state, fovea=fv, hist=self.hist, mhist=self.mhist)
         return lg
 
     def push_action(self, out) -> None:
         """Record the action just taken (for the action-history input)."""
         if self.K:
-            from train.ppo import action_features
-            feat = action_features(torch.as_tensor(np.asarray(out), device=self.dev))[None, None]
+            from train.ppo import action_features, move_features
+            t_out = torch.as_tensor(np.asarray(out), device=self.dev)
+            feat = action_features(t_out)[None, None]
             self.hist = torch.cat([feat, self.hist[..., :-3]], -1)
+            if self.move_hist:
+                mfeat = move_features(t_out)[None, None]
+                self.mhist = torch.cat([mfeat, self.mhist[..., :-2]], -1)
 
     @torch.no_grad()
     def act(self, obs: np.ndarray) -> np.ndarray:

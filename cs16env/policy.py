@@ -39,7 +39,7 @@ class _Stage(nn.Module):
 
 class Policy(nn.Module):
     def __init__(self, in_hw=(120, 160), chans=(32, 64, 64), hidden=512, fovea=0, fovea_chans=(16, 32, 32), act_hist=0, aux_now=False,
-                 loc=False, selfloc=False, startend=False):
+                 loc=False, selfloc=False, startend=False, move_hist=False, priv_dim=0):
         super().__init__()
         self.in_hw = tuple(in_hw)
         self.fovea = int(fovea)
@@ -47,6 +47,8 @@ class Policy(nn.Module):
         # most recent first). With delayed frames this makes the problem Markov again (the agent knows what it has
         # done since the frame it sees). Zero-initialised, so an existing checkpoint behaves exactly as before.
         self.act_hist = int(act_hist)
+        self.move_hist = bool(move_hist) and self.act_hist > 0
+        self.priv_dim = int(priv_dim)
         self.cnn = self._tower(chans)
         with torch.no_grad():
             n = self.cnn(torch.zeros(1, 3, *in_hw)).numel()
@@ -83,6 +85,22 @@ class Policy(nn.Module):
             # T end vs CT end, label held for the whole round (CS16Env._nav_ext [14]); never used to act. aim_map is
             # point-symmetric, so the right way to walk in the middle depends on where the round started.
             self.startend = nn.Linear(hidden, 1)
+        if self.move_hist:
+            # optional (--move-hist): own last `act_hist` movement keys (fwd in {0,+1,-1}, side in {0,-1,+1}), zero-init
+            # so resumed checkpoints start bit-identical; registered after older heads to preserve param order.
+            self.move_in = nn.Linear(2 * self.act_hist, hidden)
+            nn.init.zeros_(self.move_in.weight)
+            nn.init.zeros_(self.move_in.bias)
+        if self.priv_dim:
+            # optional training-only (--priv-critic) asymmetric Critic residual: takes detached LSTM state + true game
+            # state so V(s) has low variance without leaking privileged features into the pixel Actor.
+            self.priv_val = nn.Sequential(
+                nn.Linear(hidden + self.priv_dim, 256),
+                nn.ReLU(),
+                nn.Linear(256, 1),
+            )
+            nn.init.zeros_(self.priv_val[-1].weight)
+            nn.init.zeros_(self.priv_val[-1].bias)
 
     @staticmethod
     def _tower(chans):
@@ -96,8 +114,10 @@ class Policy(nn.Module):
     def _img(t: torch.Tensor) -> torch.Tensor:
         return t.reshape(-1, *t.shape[2:]).permute(0, 3, 1, 2).float().div_(255.0)
 
-    def encode(self, frames: torch.Tensor, fovea: torch.Tensor | None = None, hist: torch.Tensor | None = None) -> torch.Tensor:
-        """frames: uint8 [B, T, H, W, 3] (+ fovea uint8 [B, T, F, F, 3], + hist float [B, T, 3 * act_hist]) -> [B, T, hidden]."""
+    def encode(self, frames: torch.Tensor, fovea: torch.Tensor | None = None, hist: torch.Tensor | None = None,
+               mhist: torch.Tensor | None = None) -> torch.Tensor:
+        """frames: uint8 [B, T, H, W, 3] (+ fovea uint8 [B, T, F, F, 3], + hist float [B, T, 3 * act_hist],
+        + mhist float [B, T, 2 * act_hist]) -> [B, T, hidden]."""
         B, T = frames.shape[:2]
         x = self._img(frames)
         if x.shape[-2:] != self.in_hw:
@@ -110,14 +130,24 @@ class Policy(nn.Module):
         if self.act_hist:
             assert hist is not None and hist.shape[-1] == 3 * self.act_hist, "this policy needs its action history"
             z = z + self.act_in(hist.reshape(B * T, -1).to(z.dtype))
+            if self.move_hist:
+                assert mhist is not None and mhist.shape[-1] == 2 * self.act_hist, "this policy needs its movement history"
+                z = z + self.move_in(mhist.reshape(B * T, -1).to(z.dtype))
         return F.relu(z).view(B, T, -1)
 
-    def forward(self, frames: torch.Tensor, state=None, fovea: torch.Tensor | None = None, hist: torch.Tensor | None = None):
+    def value_from(self, h: torch.Tensor, priv: torch.Tensor | None = None) -> torch.Tensor:
+        v = self.value(h).squeeze(-1)
+        if priv is not None and hasattr(self, "priv_val"):
+            v = v + self.priv_val(torch.cat([h.detach(), priv.to(h.dtype)], -1)).squeeze(-1)
+        return v
+
+    def forward(self, frames: torch.Tensor, state=None, fovea: torch.Tensor | None = None, hist: torch.Tensor | None = None,
+                mhist: torch.Tensor | None = None, priv: torch.Tensor | None = None):
         """Returns (logits [B, T, sum(NVEC)], value [B, T], new LSTM state)."""
-        z = self.encode(frames, fovea, hist)
+        z = self.encode(frames, fovea, hist, mhist)
         with torch.autocast(z.device.type, enabled=False):  # LSTM in fp32 (no MPS autocast support)
             h, state = self.lstm(z.float(), state)
-            return self.heads(h), self.value(h).squeeze(-1), state
+            return self.heads(h), self.value_from(h, priv), state
 
     @staticmethod
     def split(logits: torch.Tensor):
