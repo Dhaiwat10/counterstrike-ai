@@ -28,3 +28,9 @@ results/**/*.mp4
 web/node_modules/
 web/dist/
 web/public/engine/
+
+# Linux port (scripts/linux/): built game dir + Valve content, smoke frames, local parity captures
+/game-linux
+/game-content
+results/linux_smoke/
+parity/

@@ -1,0 +1,17 @@
+# build context for scripts/linux/Dockerfile: source only, never Valve content, data or checkpoints
+game
+game-dev
+game-linux
+game-render
+game-content
+data
+checkpoints
+scratch
+results
+reports
+.venv
+web/node_modules
+web/dist
+web/public/engine
+**/__pycache__
+.git
