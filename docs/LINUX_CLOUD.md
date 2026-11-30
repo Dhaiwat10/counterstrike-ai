@@ -275,8 +275,8 @@ for it: `XASH_COMPAT` is the 64-bit switch, and FWGS's cs16-client CI builds Lin
 
 Docker Desktop is installed on the Mac, but its daemon was not running, and the Mac had ~14% free memory with ~16 GB
 wired by the training run. Starting it boots a Linux VM that reserves several GB of RAM, which could push the training
-run into swap. So the in-container build was **not run** (see the commit history and the session report for whether
-it was approved later). When it is safe (for example between training runs), this is the whole check, limited to
+run into swap. So the in-container build was **not run yet**: it is on hold until the current training
+run ends (decided 2026-12-01). When it is safe (for example between training runs), this is the whole check, limited to
 2 CPUs:
 
 ```bash
