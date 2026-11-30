@@ -1,7 +1,8 @@
 # Training on a rented Linux GPU box
 
-Status: 2026-12-01. Everything here was prepared on the Mac without a Linux machine. **Nothing in this document has
-run on Linux yet** unless the "Verified" table says so. Read that table before spending money.
+Status: 2026-12-01. Prepared on the Mac, then checked in Linux containers on the Mac (Docker Desktop, Ubuntu 24.04,
+native arm64 and emulated x86_64): the build, a headless boot with every render mode, and pixel parity on Mesa all
+work. **Nothing has run on an NVIDIA GPU or a real Linux box yet.** Read the "Verified" table before spending money.
 
 The goal: run the game engines and the PPO trainer on one rented Linux x86_64 box with an NVIDIA GPU, instead of the
 12-core Mac. Setup on the box should be a script run plus a short check.
@@ -15,12 +16,14 @@ The goal: run the game engines and the PPO trainer on one rented Linux x86_64 bo
 | xash3d patch applies to the pinned engine commit | **verified** | `git apply --check` on a clean clone of `e9b94dc` |
 | `scripts/linux/cuda-eval-agent.patch` applies | **verified** | `git apply --check`, both against this branch and against the main checkout's working tree (which has uncommitted edits) |
 | Content sync sends the right files | **verified (dry run)** | `rsync -n` with the script's exclude list over `game-dev/`: no binaries, demos or logs; includes `aim_map.bsp`, `aim_map.graph`, `yapb.cfg` |
-| Capturing Mac reference frames | **verified** | `capture_frames.py` ran once on the Mac (one engine, `nice -n 19`, shadow game dir): 16 frames in `scripts/linux/parity_ref/mac_aim_map/` |
-| Linux build compiles (engine, client, ReGameDLL, YaPB) | **not verified** | See [Container verification](#container-verification-on-the-mac) |
-| Headless engine boots a map and returns a frame on Linux | **not verified** | Same |
-| GPU rendering through EGL on NVIDIA (mode `egl`) | **untested, needs the box** | No NVIDIA GPU here |
-| Real speed (steps/s at 8–64 instances, PPO on CUDA) | **untested, needs the box** | `scripts/linux/bench.sh` measures it |
-| Pixel parity of Linux frames with the Mac renderer | **untested, needs the box** | `scripts/linux/pixel_parity.py` against the committed Mac frames |
+| Capturing Mac reference frames | **verified** | `capture_frames.py` on the Mac (one engine, `nice -n 19`, shadow game dir): 16 frames in `scripts/linux/parity_ref/mac_de_chateau/`. Two Mac captures are bit-identical |
+| Linux build compiles (engine, client, menu, ReGameDLL, YaPB) | **verified (container)** | `docker build -f scripts/linux/Dockerfile`, Ubuntu 24.04, gcc 13.3: native **arm64** (100 s, 8 jobs) and emulated **x86_64** (`--platform linux/amd64`, 16 min). The x86_64 build gives x86-64 ELF `xash3d`, `libxash.so`, `client/menu/cs/yapb_amd64.so`. No build fix was needed |
+| Headless engine boots a map and returns a frame on Linux | **verified (container)** | `smoke_frame.py` on de_dust2, 640×480, through the bridge: modes `soft` and `llvmpipe` on arm64 and x86_64; `egl` (on Mesa, no GPU) and `x11` (Xvfb) on arm64. Frames look right |
+| Game DLL chain on Linux (liblist → YaPB → ReGameDLL) | **verified (container, x86_64)** | The running engine had `yapb_amd64.so`, `cs_amd64.so`, `client_amd64.so`, `menu_amd64.so` mapped from `game-linux/`. `yb add` brought a bot in (2 players connected) |
+| Pixel parity of Linux Mesa GL frames with the Mac renderer | **verified (container)** | de_chateau, 16 poses. `llvmpipe` vs Mac GL: mean MAD **0.84** (arm64) / **0.73** (x86_64), worst 1.10. `egl` on Mesa: identical to `llvmpipe`. `soft` vs Mac GL: mean MAD **18.9** (different renderer). Linux captures repeat bit-identically. See step 4 for why not aim_map |
+| GPU rendering through EGL on NVIDIA (mode `egl`) | **untested, needs the box** | No NVIDIA GPU here. The same SDL offscreen/EGL code path works on Mesa |
+| Pixel parity of NVIDIA frames | **untested, needs the box** | Expected near the Mesa numbers. Run step 4 |
+| Real speed (steps/s at 8–64 instances, PPO on CUDA) | **untested, needs the box** | `scripts/linux/bench.sh` measures it. Container speeds below are not representative |
 
 ## Expected speed-up: probably much less than 10-15x on a 32-vCPU box
 
@@ -102,15 +105,23 @@ has the `graphics` driver capability. Set `NVIDIA_DRIVER_CAPABILITIES=all` in th
 
    ```bash
    source scripts/linux/env.sh
-   python scripts/linux/capture_frames.py --poses scripts/linux/parity_ref/mac_aim_map/poses.json --out parity/linux_aim_map
-   python scripts/linux/pixel_parity.py scripts/linux/parity_ref/mac_aim_map parity/linux_aim_map --out parity/diff_aim_map
+   python scripts/linux/capture_frames.py --poses scripts/linux/parity_ref/mac_de_chateau/poses.json --out parity/linux_de_chateau
+   python scripts/linux/pixel_parity.py scripts/linux/parity_ref/mac_de_chateau parity/linux_de_chateau --out parity/diff_de_chateau
    ```
 
    Expected: a table of 16 frames with MAD (mean absolute difference, 0–255) and the final JSON with `"ok": true`.
-   Driver differences (texture filtering, gamma) should stay at a few units. `parity/diff_aim_map/pose_NN.png` shows
-   Mac | Linux | difference ×4. The policy was trained on Mac GL frames. If the Linux `egl` frames differ visibly,
-   evaluate the checkpoint on Linux (step 6) before training. If you train in `soft` mode, expect a large MAD: it is
-   a different renderer (8-bit palette), so a Mac-trained checkpoint will see different pixels.
+   In the arm64 container, Mesa's GL (`llvmpipe`, and `egl` on Mesa) gave **mean MAD 0.84, worst 1.10**, with at most
+   0.35% of pixels off by more than 16. NVIDIA `egl` should land in the same range. `parity/diff_de_chateau/pose_NN.png` shows
+   Mac | Linux | difference ×4. The policy was trained on Mac GL frames. If the NVIDIA `egl` frames are far above ~2,
+   evaluate the checkpoint on Linux (step 6) before training. `soft` mode gave **mean MAD 18.9**: it is a different
+   renderer (8-bit palette, its own mip selection), so a checkpoint trained on Mac GL frames sees different pixels.
+
+   Why de_chateau and not aim_map: aim_map's floor and walls are random-tiling textures (`-0Sand`…`-3Sand`,
+   `-0/-1csSandWall`). The renderer picks their variant per surface from a table seeded with `time(NULL)` at every
+   engine start (`ref/common/ref_context.c`), so two aim_map captures differ by 3–5 MAD even on the same machine with
+   the same renderer. That is not a Linux problem: it also means every training engine already sees a random mix of
+   floor and wall variants. de_chateau has no random or animated textures. Two Mac captures, and two Linux captures,
+   were bit-identical (MAD 0.0).
 
 5. **Benchmark** (on the box, about 15–30 min). This decides how long to rent:
 
@@ -151,7 +162,7 @@ has the `graphics` driver capability. Set `NVIDIA_DRIVER_CAPABILITIES=all` in th
 | `scripts/linux/smoke_frame.py` | One engine: boot, load a map, save a frame, time 400 ticks. Works on the Mac too (`--mode native`) |
 | `scripts/linux/bench.sh`, `bench_envs.py`, `bench_ppo.py` | The speed table: random policy at N instances, and real `train.ppo` from a checkpoint |
 | `scripts/linux/capture_frames.py`, `pixel_parity.py`, `mac_shadow_game.sh` | Fixed-pose frames on both machines and their comparison. The shadow game dir lets the Mac capture without writing into `game-dev/` |
-| `scripts/linux/parity_ref/mac_aim_map/` | 16 Mac GL reference frames, 640×480, aim_map, spawn origin, 8 yaws × pitch 0/−15, HUD and weapon hidden, with `poses.json` |
+| `scripts/linux/parity_ref/mac_de_chateau/` | 16 Mac GL reference frames, 640×480, de_chateau, spawn origin, 8 yaws × pitch 0/−15, HUD and weapon hidden, with `poses.json` (a map without random-tiling textures, see step 4) |
 | `scripts/linux/cuda-eval-agent.patch` | For the main session to apply (the file has uncommitted edits there); see below |
 | `cs16env/bridge.py` | Platform-aware; see below |
 | `tests/test_bridge_platform.py` | Unit test: `python tests/test_bridge_platform.py` |
@@ -180,10 +191,10 @@ In order of preference. Pick one with `CS16_HEADLESS` (or `EngineConfig.headless
 
 | Mode | What it does | Needs | Status |
 |---|---|---|---|
-| `egl` (a) | GL renderer (same as the Mac). SDL's `offscreen` video driver creates an EGL pbuffer on an EGL device (`EGL_EXT_platform_device`). No X server. `CS16_EGL_DEVICE=N` picks a GPU (SDL reads it as `SDL_HINT_EGL_DEVICE`) | SDL2 ≥ 2.0.16 built with EGL (Ubuntu's is), `libEGL_nvidia.so` + glvnd vendor JSON | Untested on NVIDIA. Should be testable on Mesa in a container (same SDL code path, different driver), but even that is not done yet: [Container verification](#container-verification-on-the-mac) |
-| `x11` (b) | GL renderer through an X server you start: `CS16_DISPLAY=:99` or `DISPLAY`. Plain `Xvfb :99` gives Mesa software GL. For GPU GL under X, run a headless NVIDIA Xorg (`sudo nvidia-xconfig --allow-empty-initial-configuration --use-display-device=None --virtual=1920x1080`, then `Xorg :99`) | X server, `xvfb` (installed by the scripts) | Untested |
-| `llvmpipe` (c) | GL renderer on Mesa's CPU rasteriser through EGL, no GPU or X. Forces the Mesa EGL vendor and `LP_NUM_THREADS=1` (otherwise each engine starts one thread per core) | `libegl-mesa0`, `libgl1-mesa-dri` | Untested |
-| `soft` (c) | The engine's software renderer (`-ref soft -nopresent`) with SDL's `dummy` driver. No GL at all, works anywhere. On the Mac it was the fastest at 320×240, but it costs CPU per pixel and renders differently from GL (palette) | nothing | Untested on Linux; `-ref soft -nopresent` is measured on the Mac (`docs/PHASE0_RESULTS.md`) |
+| `egl` (a) | GL renderer (same as the Mac). SDL's `offscreen` video driver creates an EGL pbuffer on an EGL device (`EGL_EXT_platform_device`). No X server. `CS16_EGL_DEVICE=N` picks a GPU (SDL reads it as `SDL_HINT_EGL_DEVICE`) | SDL2 ≥ 2.0.16 built with EGL (Ubuntu's is), `libEGL_nvidia.so` + glvnd vendor JSON | Untested on NVIDIA. **Works on Mesa** in the container (same SDL code path, Mesa's software EGL device): boots, frames identical to `llvmpipe` |
+| `x11` (b) | GL renderer through an X server you start: `CS16_DISPLAY=:99` or `DISPLAY`. Plain `Xvfb :99` gives Mesa software GL. For GPU GL under X, run a headless NVIDIA Xorg (`sudo nvidia-xconfig --allow-empty-initial-configuration --use-display-device=None --virtual=1920x1080`, then `Xorg :99`) | X server, `xvfb` (installed by the scripts) | **Works with Xvfb** in the container (Mesa GL). NVIDIA Xorg untested |
+| `llvmpipe` (c) | GL renderer on Mesa's CPU rasteriser through EGL, no GPU or X. Forces the Mesa EGL vendor and `LP_NUM_THREADS=1` (otherwise each engine starts one thread per core) | `libegl-mesa0`, `libgl1-mesa-dri` | **Works** in the container (arm64, x86_64). Parity with Mac GL: MAD 0.7–0.8. Slow at 640×480 with one thread |
+| `soft` (c) | The engine's software renderer (`-ref soft -nopresent`) with SDL's `dummy` driver. No GL at all, works anywhere. On the Mac it was the fastest at 320×240, but it costs CPU per pixel and renders differently from GL (palette) | nothing | **Works** in the container (arm64, x86_64), the fastest CPU mode. Parity with Mac GL: MAD ~19 (different renderer) |
 
 Why the existing Mac flags carry over: the patch's `-hiddenwindow`, `-nohighdpi` and `-nopresent` are plain SDL
 calls with no macOS-only code. `+voice_enable 0` stays (no microphone either way). The bridge itself
@@ -273,29 +284,54 @@ for it: `XASH_COMPAT` is the 64-bit switch, and FWGS's cs16-client CI builds Lin
 
 ## Container verification on the Mac
 
-Docker Desktop is installed on the Mac, but its daemon was not running, and the Mac had ~14% free memory with ~16 GB
-wired by the training run. Starting it boots a Linux VM that reserves several GB of RAM, which could push the training
-run into swap. So the in-container build was **not run yet**: it is on hold until the current training
-run ends (decided 2026-12-01). When it is safe (for example between training runs), this is the whole check, limited to
-2 CPUs:
+Run 2026-12-01 while training was paused, in Docker Desktop (VM with 12 CPUs, 7.75 GB). Content mounted read-only
+from `game-dev/`, never baked into the image.
 
 ```bash
-# native arm64 container: same scripts, aarch64 build (_arm64.so); much faster on Apple silicon than emulated amd64
-docker build -f scripts/linux/Dockerfile --build-arg JOBS=2 -t cs16-linux:arm64 .
-# then a headless boot with the software fallback and one frame, content mounted read-only from game-dev/
-docker run --rm --cpus 2 --shm-size=1g -v "$(git rev-parse --path-format=absolute --git-common-dir)/../game-dev:/content:ro" \
+# native arm64 (Apple silicon; same scripts, _arm64.so). Add --platform linux/amd64 to both commands for the exact
+# target (emulated: the build takes ~16 min instead of ~2)
+docker build -f scripts/linux/Dockerfile --build-arg JOBS=8 -t cs16-linux:arm64 .
+docker run --rm --cpus 8 --shm-size=1g -v "$(git rev-parse --path-format=absolute --git-common-dir)/../game-dev:/content:ro" \
   cs16-linux:arm64 bash -c 'scripts/linux/sync_content.sh --local /content game-linux \
-  && CS16_HEADLESS=soft nice -n 19 .venv/bin/python scripts/linux/smoke_frame.py --mode soft --out /tmp/f.png \
-  && CS16_HEADLESS=llvmpipe nice -n 19 .venv/bin/python scripts/linux/smoke_frame.py --mode llvmpipe --out /tmp/g.png'
-# amd64 (exact target, emulated, slow): add --platform linux/amd64 to both commands
+  && .venv/bin/python scripts/linux/smoke_frame.py --mode soft --out /tmp/f.png \
+  && .venv/bin/python scripts/linux/smoke_frame.py --mode llvmpipe --out /tmp/g.png \
+  && P=scripts/linux/parity_ref/mac_de_chateau \
+  && .venv/bin/python scripts/linux/capture_frames.py --poses $P/poses.json --mode llvmpipe --out /tmp/p \
+  && .venv/bin/python scripts/linux/pixel_parity.py $P /tmp/p'
 ```
+
+Results:
+
+| Check | arm64 (native) | x86_64 (emulated) |
+|---|---|---|
+| Build (engine, client, menu, ReGameDLL, YaPB) | ok, 100 s | ok, 983 s |
+| `soft` boot + frame, de_dust2 640×480 | ok: 232 agent steps/s, boot 0.7 s | ok: 135 steps/s |
+| `llvmpipe` boot + frame | ok: 17 steps/s (`LP_NUM_THREADS=1`) | ok: 11 steps/s |
+| `egl` on Mesa (no GPU: llvmpipe through an EGL device) | ok: 88 steps/s (llvmpipe with all threads) | not run |
+| `x11` with `Xvfb :99` | ok: 16 steps/s | not run |
+| Game DLL chain + a YaPB bot | not run | ok |
+| Parity vs Mac GL, de_chateau: `llvmpipe` / `soft` | MAD 0.84 / 18.9 | MAD 0.73 / not run |
+
+Steps/s are one engine in a VM, or under emulation: not a guide to the box. They do show the order: `soft` is
+cheap, and CPU-rendered GL (`llvmpipe`) costs a lot at 640×480. On a box without NVIDIA EGL, `soft` is the only
+CPU mode fast enough for training, and its frames are far from the Mac's.
+
+What failed on the way, now fixed on this branch:
+
+- `check_game_dir()` and the scripts required `valve/gameinfo.txt`. The Steam layout has `valve/liblist.gam` and no
+  `gameinfo.txt`, so `smoke_frame.py` stopped with `{"ok": false, "error": "game dir incomplete", "missing":
+  ["valve/gameinfo.txt"]}`. They now check `valve/liblist.gam`.
+- The first parity run used aim_map and gave MAD 3–5 even between two Linux runs: random-tiling textures (step 4).
+  The reference set is now de_chateau, and `capture_frames.py` warns about maps with random-tiling textures.
 
 ## Open risks
 
 - SDL2's `offscreen` driver with a **desktop GL** (compatibility profile) context on NVIDIA EGL is the one part
-  nobody here has run. If it fails, the fallbacks are, in order: `x11` with a headless NVIDIA Xorg (GPU GL), `x11`
-  with Xvfb (Mesa CPU GL), `soft`.
+  nobody here has run (the same path works on Mesa's EGL device in the container). If it fails, the fallbacks are, in
+  order: `x11` with a headless NVIDIA Xorg (GPU GL), `x11` with Xvfb (Mesa CPU GL; slow), `soft` (fast, but frames far
+  from the Mac's).
 - VRAM per engine GL context on NVIDIA, with 32–64 contexts on one GPU next to the learner.
-- Case-sensitive file lookups in ReGameDLL/YaPB on Linux (see above).
+- Case-sensitive file lookups in ReGameDLL/YaPB on Linux (see above). de_dust2, de_chateau and YaPB bots on de_dust2
+  worked in the container; aim_map and the scenario files were not exercised there.
 - Mixed renderer for a Mac-trained policy: if Linux frames differ (pixel parity), check the checkpoint's kill rate on
   Linux before a long run.

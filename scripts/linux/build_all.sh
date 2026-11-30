@@ -152,7 +152,7 @@ done
 
 say "done"
 file "$OUT/xash3d" "$OUT/libxash.so" "$OUT/cstrike/dlls/cs_$ARCH.so" "$OUT/cstrike/dlls/yapb_$ARCH.so" | sed 's/, BuildID.*//'
-if [ ! -f "$OUT/valve/gameinfo.txt" ] || [ ! -f "$OUT/cstrike/liblist.gam" ]; then
+if [ ! -f "$OUT/valve/liblist.gam" ] || [ ! -f "$OUT/cstrike/liblist.gam" ]; then
   echo
   echo "No Valve content in $OUT yet. From the Mac (the machine with game-dev/), run:"
   echo "  scripts/linux/sync_content.sh <user@this-box> [path of this repo on the box]"

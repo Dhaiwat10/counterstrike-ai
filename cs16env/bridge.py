@@ -64,7 +64,7 @@ class PlatformLayout:
 
     def required_files(self) -> list[str]:
         return [self.executable, self.engine_lib, self.filesystem_lib, *(lib for _, lib in self.ref_libs),
-                self.client_lib, self.server_lib, self.yapb_lib, "cstrike/liblist.gam", "valve/gameinfo.txt"]
+                self.client_lib, self.server_lib, self.yapb_lib, "cstrike/liblist.gam", "valve/liblist.gam"]
 
 
 def platform_layout(system: str | None = None, machine: str | None = None) -> PlatformLayout:

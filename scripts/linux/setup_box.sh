@@ -106,7 +106,7 @@ from cs16env.bridge import DEFAULT_GAME_DIR, check_game_dir
 m = check_game_dir(DEFAULT_GAME_DIR)
 print(f"{DEFAULT_GAME_DIR}: " + ("complete" if not m else "missing " + ", ".join(m)))
 EOF
-if [ ! -f game-linux/valve/gameinfo.txt ] || [ ! -f game-linux/cstrike/maps/aim_map.bsp ]; then
+if [ ! -f game-linux/valve/liblist.gam ] || [ ! -f game-linux/cstrike/maps/aim_map.bsp ]; then
   echo
   echo "Valve content is not here yet. On the Mac run:"
   echo "  scripts/linux/sync_content.sh <user@this-box> $(basename "$REPO")"
