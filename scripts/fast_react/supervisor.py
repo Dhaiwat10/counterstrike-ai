@@ -106,7 +106,10 @@ def log(msg: str) -> None:
 
 def machine_stats() -> dict:
     eng = int(subprocess.run("pgrep -f 'xash3d -game' | wc -l", shell=True, capture_output=True, text=True).stdout.strip() or 0)
-    b = subprocess.run(["pmset", "-g", "batt"], capture_output=True, text=True).stdout
+    try:
+        b = subprocess.run(["pmset", "-g", "batt"], capture_output=True, text=True).stdout
+    except FileNotFoundError:  # no pmset (Linux box): no battery
+        b = "AC Power"
     m = re.search(r"(\d+)%", b)
     return dict(engines=eng, battery_pct=int(m.group(1)) if m else None, on_ac="AC Power" in b,
                 free_gb=round(shutil.disk_usage(ROOT).free / 1e9, 1))

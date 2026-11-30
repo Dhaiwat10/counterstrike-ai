@@ -10,17 +10,100 @@ from __future__ import annotations
 import ctypes as C
 import mmap
 import os
+import platform
 import socket
 import subprocess
 import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Mapping
 
 import numpy as np
 
 REPO = Path(__file__).resolve().parent.parent
-DEFAULT_GAME_DIR = REPO / "game-dev"
+
+# ---------------------------------------------------------------------------- platform layout
+# Everything that differs between the macOS (Apple silicon) setup and a headless Linux (x86_64) box.
+# On macOS nothing here changes what the bridge does: same game dir, same /tmp files, same command
+# line, inherited environment (tests/test_bridge_platform.py pins that). See docs/LINUX_CLOUD.md.
+
+_ARCH = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64", "i386": "i386", "i686": "i386"}
+
+# CS16_HEADLESS / EngineConfig.headless values (Linux only, except "" and "soft")
+HEADLESS_MODES = {
+    "": "native window (hidden with -hiddenwindow); needs a window system: macOS, or DISPLAY on Linux",
+    "egl": "OpenGL through EGL on the GPU, no X server (SDL 'offscreen' video driver); preferred on a GPU box",
+    "x11": "OpenGL through an existing X server: DISPLAY (or CS16_DISPLAY), e.g. Xvfb or a headless NVIDIA Xorg",
+    "llvmpipe": "OpenGL through EGL on Mesa's llvmpipe CPU rasteriser, no GPU or X server needed",
+    "soft": "the engine's software renderer (-ref soft -nopresent) with SDL's 'dummy' video driver; works anywhere",
+}
+
+
+@dataclass(frozen=True)
+class PlatformLayout:
+    """File names the engine build uses on one platform (relative to the game dir)."""
+    system: str                 # "Darwin" / "Linux"
+    arch: str                   # "arm64" / "amd64"
+    lib_ext: str                # "dylib" / "so"
+    executable: str             # launcher, run from the game dir
+    engine_lib: str
+    ref_libs: tuple[tuple[str, str], ...]   # (renderer name, library)
+    menu_lib: str
+    filesystem_lib: str
+    client_lib: str             # CS client logic (cs16-client)
+    cs_menu_lib: str            # CS menu (cs16-client mainui_cpp)
+    server_lib: str             # game logic (ReGameDLL_CS, XASH_COMPAT)
+    yapb_lib: str               # bots; liblist.gam points the engine here, YaPB then loads server_lib
+    liblist_key: str            # liblist.gam key for the game library
+    liblist_value: str
+    tmp_root: str               # where the bridge socket + frame file go
+
+    def ref_lib(self, renderer: str) -> str:
+        return dict(self.ref_libs)[renderer]
+
+    def required_files(self) -> list[str]:
+        return [self.executable, self.engine_lib, self.filesystem_lib, *(lib for _, lib in self.ref_libs),
+                self.client_lib, self.server_lib, self.yapb_lib, "cstrike/liblist.gam", "valve/gameinfo.txt"]
+
+
+def platform_layout(system: str | None = None, machine: str | None = None) -> PlatformLayout:
+    system = system or platform.system()
+    arch = _ARCH.get((machine or platform.machine()).lower(), (machine or platform.machine()).lower())
+    if system == "Darwin":
+        ext, key, tmp = "dylib", "gamedll_osx", "/tmp"
+    elif system == "Linux":
+        ext, key, tmp = "so", "gamedll_linux", "/dev/shm"
+    else:
+        raise ValueError(f"unsupported platform {system!r} (the bridge needs POSIX sockets + mmap)")
+    sfx = f"_{arch}.{ext}"  # Xash3D FWGS library naming for 64-bit builds (Documentation/library-naming.md)
+    return PlatformLayout(
+        system=system, arch=arch, lib_ext=ext, executable="xash3d", engine_lib=f"libxash.{ext}",
+        ref_libs=tuple((r, f"libref_{r}.{ext}") for r in ("gl", "soft", "null")),
+        menu_lib=f"libmenu.{ext}", filesystem_lib=f"filesystem_stdio.{ext}",
+        client_lib=f"cstrike/cl_dlls/client{sfx}", cs_menu_lib=f"cstrike/cl_dlls/menu{sfx}",
+        server_lib=f"cstrike/dlls/cs{sfx}", yapb_lib=f"cstrike/dlls/yapb{sfx}",
+        liblist_key=key, liblist_value=f"dlls/yapb.{ext}", tmp_root=tmp,
+    )
+
+
+def default_game_dir(system: str | None = None, environ: Mapping[str, str] | None = None, repo: Path = REPO) -> Path:
+    """CS16_GAME_DIR if set; else game-dev/ (macOS), or game-linux/ when it exists on Linux (scripts/linux/build_all.sh)."""
+    environ = os.environ if environ is None else environ
+    if environ.get("CS16_GAME_DIR"):
+        return Path(environ["CS16_GAME_DIR"])
+    if (system or platform.system()) == "Linux" and (repo / "game-linux").is_dir():
+        return repo / "game-linux"
+    return repo / "game-dev"
+
+
+def check_game_dir(game_dir: Path, layout: PlatformLayout | None = None) -> list[str]:
+    """Missing files (empty list = the game dir looks complete for this platform)."""
+    layout = layout or platform_layout()
+    return [f for f in layout.required_files() if not (Path(game_dir) / f).exists()]
+
+
+DEFAULT_GAME_DIR = default_game_dir()
 
 ACTION_MAGIC = 0x31415343
 STATE_MAGIC = 0x31535343
@@ -93,16 +176,102 @@ class EngineConfig:
     map: str = "de_dust2"
     extra_args: tuple[str, ...] = ()
     log: bool = False
+    # Headless rendering mode, one of HEADLESS_MODES. None = the CS16_HEADLESS environment variable, unset/"" = a native
+    # (hidden) window exactly as before. "soft" overrides `renderer`; "egl"/"x11"/"llvmpipe" use the GL renderer.
+    headless: str | None = None
 
 
 class BridgeError(RuntimeError):
     pass
 
 
+def resolve_headless(cfg: EngineConfig, environ: Mapping[str, str] | None = None) -> str:
+    environ = os.environ if environ is None else environ
+    mode = (environ.get("CS16_HEADLESS", "") if cfg.headless is None else cfg.headless).strip().lower()
+    if mode not in HEADLESS_MODES:
+        raise ValueError(f"unknown headless mode {mode!r}; one of {sorted(HEADLESS_MODES)}")
+    return mode
+
+
+def tmp_root(system: str | None = None, environ: Mapping[str, str] | None = None) -> str:
+    """Directory for the per-engine socket + frame file. macOS: /tmp (as always). Linux: /dev/shm (tmpfs, so the frame
+    file never hits a disk) when it is writable and has room, else /tmp. CS16_TMP_DIR overrides both."""
+    environ = os.environ if environ is None else environ
+    if environ.get("CS16_TMP_DIR"):
+        return environ["CS16_TMP_DIR"]
+    if (system or platform.system()) != "Linux":
+        return "/tmp"
+    root = "/dev/shm"
+    try:
+        st = os.statvfs(root)
+        # one engine touches at most SHM_HEADER + MAX_FRAME (~6 MB) of it; Docker's default /dev/shm is only 64 MB
+        if os.access(root, os.W_OK) and st.f_bavail * st.f_frsize >= 4 * (SHM_HEADER + MAX_FRAME):
+            return root
+    except OSError:
+        pass
+    return "/tmp"
+
+
+def launch_plan(cfg: EngineConfig, sock_path: str, shm_path: str, system: str | None = None,
+                environ: Mapping[str, str] | None = None) -> tuple[list[str], dict[str, str] | None]:
+    """Engine command line and environment (None = inherit unchanged) for one bridge engine."""
+    system = system or platform.system()
+    environ = os.environ if environ is None else environ
+    mode = resolve_headless(cfg, environ)
+    if system != "Linux" and mode not in ("", "soft"):
+        raise ValueError(f"headless mode {mode!r} is Linux-only")
+    c = cfg
+    renderer = "soft" if mode == "soft" else ("gl" if mode in ("egl", "x11", "llvmpipe") else c.renderer)
+    args = [
+        "./xash3d", "-game", "cstrike", "-windowed", "-nosound", "-nohighdpi",
+        "-width", str(c.width), "-height", str(c.height), "-ref", renderer,
+        "-bridge", sock_path, "-bridge_shm", shm_path,
+        *(["-hiddenwindow"] if c.hidden else []),
+        *(["-nopresent"] if mode == "soft" else []),
+        *(["-log", "-dev", "1"] if c.log else []),
+        "+volume", "0", "+voice_enable", "0", "+sv_lan", "1",
+        "+host_framerate", f"{c.tick}", "+cl_showfps", "0",
+        "+maxplayers", str(c.maxplayers),
+        *c.extra_args,
+    ]
+    if system != "Linux" and mode == "":
+        return args, None                                  # macOS: exactly the historical launch
+    env = dict(environ)
+    if system == "Linux":
+        gd = str(Path(c.game_dir).resolve())
+        env["LD_LIBRARY_PATH"] = gd + (":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
+        env.setdefault("SDL_AUDIODRIVER", "dummy")
+        if mode in ("egl", "llvmpipe"):
+            env["SDL_VIDEODRIVER"] = "offscreen"           # SDL2 >= 2.0.16: EGL pbuffer + EGL_EXT_platform_device
+            env.pop("DISPLAY", None)
+            env.pop("WAYLAND_DISPLAY", None)
+            if env.get("CS16_EGL_DEVICE"):
+                env["SDL_HINT_EGL_DEVICE"] = env["CS16_EGL_DEVICE"]   # SDL2 reads this literal name: EGL device index
+        if mode == "llvmpipe":
+            env["__EGL_VENDOR_LIBRARY_FILENAMES"] = env.get("CS16_MESA_EGL_VENDOR",
+                                                            "/usr/share/glvnd/egl_vendor.d/50_mesa.json")
+            env["LIBGL_ALWAYS_SOFTWARE"] = "1"
+            env["GALLIUM_DRIVER"] = "llvmpipe"
+        if mode in ("llvmpipe", "x11"):
+            env.setdefault("LP_NUM_THREADS", "1")          # llvmpipe would start one thread per core in every engine
+        if mode == "x11":
+            disp = env.get("CS16_DISPLAY") or env.get("DISPLAY")
+            if not disp:
+                raise ValueError("headless mode 'x11' needs DISPLAY or CS16_DISPLAY (e.g. an Xvfb server)")
+            env["DISPLAY"] = disp
+            env["SDL_VIDEODRIVER"] = "x11"
+        if mode == "soft":
+            env["SDL_VIDEODRIVER"] = "dummy"
+    elif mode == "soft":
+        pass                                               # macOS soft: same window system, just -ref soft -nopresent
+    return args, env
+
+
 class EngineBridge:
     def __init__(self, cfg: EngineConfig | None = None, start_timeout: float = 30.0, step_timeout: float = 120.0):
         self.cfg = cfg or EngineConfig()
-        self._tmp = tempfile.mkdtemp(prefix="cs16b_", dir="/tmp")
+        args, env = launch_plan(self.cfg, "", "")  # validate the headless mode before creating anything
+        self._tmp = tempfile.mkdtemp(prefix="cs16b_", dir=tmp_root())
         self.sock_path = os.path.join(self._tmp, "s")
         self.shm_path = os.path.join(self._tmp, "f")
         self._seq = 0
@@ -116,26 +285,26 @@ class EngineBridge:
         srv.settimeout(start_timeout)
 
         c = self.cfg
-        args = [
-            "./xash3d", "-game", "cstrike", "-windowed", "-nosound", "-nohighdpi",
-            "-width", str(c.width), "-height", str(c.height), "-ref", c.renderer,
-            "-bridge", self.sock_path, "-bridge_shm", self.shm_path,
-            *(["-hiddenwindow"] if c.hidden else []),
-            *(["-log", "-dev", "1"] if c.log else []),
-            "+volume", "0", "+voice_enable", "0", "+sv_lan", "1",
-            "+host_framerate", f"{c.tick}", "+cl_showfps", "0",
-            "+maxplayers", str(c.maxplayers),
-            *c.extra_args,
-        ]
+        args, env = launch_plan(c, self.sock_path, self.shm_path)
+        # CS16_ENGINE_LOG_DIR: keep each engine's stdout/stderr (the default discards them, as always)
+        out = subprocess.DEVNULL
+        log_dir = os.environ.get("CS16_ENGINE_LOG_DIR")
+        if log_dir:
+            os.makedirs(log_dir, exist_ok=True)
+            out = open(os.path.join(log_dir, f"engine_{os.getpid()}_{os.path.basename(self._tmp)}.log"), "wb")
         self.proc = subprocess.Popen(
             args, cwd=c.game_dir, stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+            stdout=out, stderr=out if log_dir else subprocess.DEVNULL, start_new_session=True, env=env,
         )
+        if log_dir:
+            out.close()
         try:
             self.conn, _ = srv.accept()
         except socket.timeout as e:
+            rc = self.proc.poll()
             self.close()
-            raise BridgeError("engine did not connect to the bridge socket") from e
+            hint = "" if rc is None else f" (engine exited with code {rc}; set CS16_ENGINE_LOG_DIR to keep its output)"
+            raise BridgeError("engine did not connect to the bridge socket" + hint) from e
         finally:
             srv.close()
         self.conn.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 20)

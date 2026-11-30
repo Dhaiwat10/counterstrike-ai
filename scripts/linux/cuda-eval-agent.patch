@@ -1,0 +1,16 @@
+diff --git a/train/eval_agent.py b/train/eval_agent.py
+index 525ce26..07652f2 100644
+--- a/train/eval_agent.py
++++ b/train/eval_agent.py
+@@ -30,7 +30,10 @@ class TorchAgent:
+         ck = torch.load(ckpt, map_location="cpu")
+         a = ck["args"]
+         self.hw = tuple(a["hw"])
+-        self.dev = torch.device(device if (device != "mps" or torch.backends.mps.is_available()) else "cpu")
++        # "mps" (the default) = the local accelerator: MPS on the Mac, CUDA on a Linux GPU box, else the CPU
++        if device == "mps" and not torch.backends.mps.is_available():
++            device = "cuda" if torch.cuda.is_available() else "cpu"
++        self.dev = torch.device(device)
+         self.fovea = int(a.get("fovea", 0))
+         self.res = tuple(a.get("res", (320, 240)))  # render resolution this policy was trained at
+         self.K = int(a.get("act_hist", 0))  # policies trained with --act-hist see their own last K actions
