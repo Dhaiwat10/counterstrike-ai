@@ -155,6 +155,13 @@ def _worker(remote, scenario, seed, hw, fovea, knobs, rewards, res=(320, 240), p
     env.first_shot_window = float(rewards.get("first_shot_window", 0.8))
     env.first_shot_deg = float(rewards.get("first_shot_deg", 3.0))
     env.first_shot_speed = float(rewards.get("first_shot_speed", 100.0))
+    env.kill_speed_bonus = float(rewards.get("kill_speed_bonus", 0.0))      # --kill-speed-bonus
+    env.kill_speed_window = float(rewards.get("kill_speed_window", 2.0))
+    env.teacher_lead = float(rewards.get("teacher_lead", 0.0))              # --teacher-lead
+    env.teacher_dz = float(rewards.get("teacher_dz", 0.0))                  # --teacher-dz
+    env.peek_jiggle = float(rewards.get("peek_jiggle", 0.0))                # --peek-jiggle
+    if rewards.get("strafe_diffs"):
+        env.strafe_diffs = tuple(rewards["strafe_diffs"])                   # --strafe-diffs
     env.fire_rule = rewards.get("fire_rule", "tap")
     env.hold_cost, env.hold_deg = rewards.get("hold_cost", 0.0), rewards.get("hold_deg", 1.5)
     priv_on = bool(rewards.get("priv_critic", False))
@@ -190,6 +197,7 @@ def _worker(remote, scenario, seed, hw, fovea, knobs, rewards, res=(320, 240), p
     def choose_round():  # before each reset: usually the current stage, sometimes an earlier one
         state["delayed"] = False
         state["passive"] = False
+        state["strafer"] = False
         if duel:  # opponent stage (DUEL_STAGES): stage 1 = the stays-put shooter; later stages keep a share of it
             set_knobs(state["cur"])
             d = pick_round_delay(rng, rewards.get("round_delays"))  # --round-delays: this round's reaction delay
@@ -239,12 +247,29 @@ def _worker(remote, scenario, seed, hw, fovea, knobs, rewards, res=(320, 240), p
             delay = env.delay_steps
             set_knobs(dict(state["cur"], bot=1)); state["passive"] = True
             env.delay_steps = delay
+        # --strafe-frac: share of the other rounds against the scripted strafing shooter (bot level 4; tracked apart)
+        elif rewards.get("strafe_frac", 0.0) > 0 and rng.random() < rewards["strafe_frac"]:
+            delay = env.delay_steps
+            set_knobs(dict(state["cur"], bot=4)); state["strafer"] = True
+            if rewards.get("strafe_max_dist", 0.0) > 0:
+                env.arena_max_dist = min(env.arena_max_dist, rewards["strafe_max_dist"])
+            env.delay_steps = delay
 
     choose_round()
     obs, info = env.reset(seed=seed)
 
-    def views(o):
-        return views_from_frame(o, hw, fovea, extra_scale=prior_scale)
+    stack = int(rewards.get("fovea_stack", 1))
+    prev_fov = [None]
+
+    def views(o, first=False):
+        """first: the frame opens a new round (its "previous" crosshair crop is itself: no motion yet)."""
+        v = views_from_frame(o, hw, fovea, extra_scale=prior_scale)
+        if stack <= 1 or not fovea:
+            return v
+        fov = v[1]
+        prev = fov if (first or prev_fov[0] is None) else prev_fov[0]
+        prev_fov[0] = fov
+        return (v[0], np.concatenate([fov, prev], -1), *v[2:])
 
     def labels(inf):  # training-only labels (N_LABELS values, + N_NAV with nav); see CS16Env._aux_ext / _nav_ext
         lab = np.concatenate([inf["aux"], inf.get("aux_ext", np.zeros(N_LABELS - 3, np.float32))]).astype(np.float32)
@@ -259,11 +284,17 @@ def _worker(remote, scenario, seed, hw, fovea, knobs, rewards, res=(320, 240), p
             if ne[12] != 1:
                 ne[6] = 0.0
         out = np.concatenate([lab, ne])
+        if rewards.get("vel", False):  # --vel: 6 more columns = the enemy's bearing rate (yaw, pitch deg/step, valid) now and in the seen frame
+            v = np.array(inf.get("vel_now", np.zeros(6, np.float32)), np.float32)
+            if duel and ne[13] <= 0:
+                v[2] = v[5] = 0.0
+            out = np.concatenate([out, v])
         if rewards.get("label_delay", False):  # --teacher-delay-mult: one extra column = this round's delay in steps
             out = np.concatenate([out, np.array([env.delay_steps], np.float32)])
         return out
 
-    remote.send((views(obs), labels(info), info["priv"]) if priv_on else (views(obs), labels(info)))
+    v_first = views(obs, first=True)
+    remote.send((v_first, labels(info), info["priv"]) if priv_on else (v_first, labels(info)))
     ep_ret = 0.0
     dstat = dict(los=False, fight=False, hp=100, n=0, past=0)  # real duel: did this round reach a fight; time past own line
     from cs16env.nav import MAP_SPAWNS as _SP
@@ -293,7 +324,7 @@ def _worker(remote, scenario, seed, hw, fovea, knobs, rewards, res=(320, 240), p
                               first_shot=info.get("first_shot_time"),
                               rehearsal=state["rehearsing"], delayed=state["delayed"],
                               no_contest=info.get("no_contest", False), leashed=info.get("leashed", False),
-                              passive=state["passive"], side=side, enemy_model=info.get("enemy_model"),
+                              passive=state["passive"], strafer=state["strafer"], side=side, enemy_model=info.get("enemy_model"),
                               delay_ms=int(round(env.delay_steps * env.tick * env.repeat * 1000)))
                     if duel:
                         ep.update(duel=True, camp=state.get("camp", False), diff=state.get("diff", 0), fight=dstat["fight"],
@@ -306,10 +337,11 @@ def _worker(remote, scenario, seed, hw, fovea, knobs, rewards, res=(320, 240), p
                         final = (views(obs), info["priv"]) if priv_on else views(obs)  # bootstrap V(final obs) on a time-limit cut
                     choose_round()
                     obs, info = env.reset()
+                v_obs = views(obs, first=bool(term or trunc))
                 if priv_on:
-                    remote.send((views(obs), labels(info), r, bool(term), bool(trunc), final, ep, info["priv"]))
+                    remote.send((v_obs, labels(info), r, bool(term), bool(trunc), final, ep, info["priv"]))
                 else:
-                    remote.send((views(obs), labels(info), r, bool(term), bool(trunc), final, ep))
+                    remote.send((v_obs, labels(info), r, bool(term), bool(trunc), final, ep))
             elif cmd == "knobs":
                 state["cur"] = dict(data); state["pool"] = list(data.get("pool", []))  # takes effect from the next round
             elif cmd == "close":
@@ -735,6 +767,8 @@ def seq_forward(model, frames, fov, state, starts, hist=None, want_loc=False, wa
         ax = model.aux(o)
         if hasattr(model, "aux_now"):
             ax = torch.cat([ax, model.aux_now(o)], -1)
+        if hasattr(model, "vel"):  # (always the LAST four columns of ax)
+            ax = torch.cat([ax, model.vel(o)], -1)
         if want_loc:
             return model.heads(o), val, ax, model.loc(o)
         if want_selfloc:  # [..., :4] where am I, [..., 4] which end did I start from (if the model has that head)
@@ -759,7 +793,7 @@ def grow_state(saved, target):
 
 
 def build_resumed_policy(resume, act_hist=0, aux_now=0.0, loc=0.0, selfloc=0.0, startend=0.0,
-                         move_hist=False, priv_dim=0):
+                         move_hist=False, priv_dim=0, vel=0.0, fovea_stack=0):
     """The policy for --resume: the saved weights, plus any NEW inputs/heads (--act-hist growth, --aux-now, ...) left at
     their zero initialisation, so the resumed policy acts exactly like the saved one until they learn
     (tests/test_resume_act_hist.py checks this on the real checkpoint)."""
@@ -768,13 +802,17 @@ def build_resumed_policy(resume, act_hist=0, aux_now=0.0, loc=0.0, selfloc=0.0, 
     k_old = int(ra.get("act_hist", 0))
     assert act_hist == 0 or act_hist >= k_old, "--act-hist can grow on resume (zero-padded), never shrink"
     has = {p: any(k.startswith(p + ".") for k in resume["model"])
-           for p in ("aux_now", "loc", "selfloc", "startend", "move_in", "priv_val")}
+           for p in ("aux_now", "loc", "selfloc", "startend", "move_in", "priv_val", "vel")}
     use_priv = int(priv_dim) or (int(ra.get("priv_dim", 0)) if has["priv_val"] else 0)
     model = Policy(in_hw=hw, chans=chans, fovea=fovea, act_hist=act_hist or k_old, aux_now=bool(aux_now) or has["aux_now"],
                    loc=bool(loc) or has["loc"], selfloc=bool(selfloc) or has["selfloc"], startend=bool(startend) or has["startend"],
-                   move_hist=bool(move_hist) or has["move_in"], priv_dim=use_priv)
-    missing, unexpected = model.load_state_dict(grow_state(resume["model"], model.state_dict()), strict=False)
-    assert not unexpected and all(k.startswith(("act_in.", "aux_now.", "loc.", "selfloc.", "startend.", "move_in.", "priv_val.")) for k in missing), (missing, unexpected)
+                   move_hist=bool(move_hist) or has["move_in"], priv_dim=use_priv, vel=bool(vel) or has["vel"],
+                   fovea_stack=max(int(fovea_stack), int(ra.get("fovea_stack", 1))))
+    saved = Policy.grow_fovea_stack(resume["model"], model.state_dict())
+    tgt_sd = model.state_dict()  # a training-only head whose size changed (e.g. the velocity head) starts fresh
+    saved = {k: v for k, v in saved.items() if not (k.startswith("vel.") and k in tgt_sd and v.shape != tgt_sd[k].shape)}
+    missing, unexpected = model.load_state_dict(grow_state(saved, model.state_dict()), strict=False)
+    assert not unexpected and all(k.startswith(("act_in.", "aux_now.", "loc.", "selfloc.", "startend.", "move_in.", "priv_val.", "vel.")) for k in missing), (missing, unexpected)
     return model
 
 
@@ -810,7 +848,8 @@ def soft_bins(table, x):
     return tgt
 
 
-def teacher_loss_soft(lg, lab, fire_head=True, near_mult=1.0, near_deg=0.0, fire_out=None, pitch_deadband=0.0, step_w=None):
+def teacher_loss_soft(lg, lab, fire_head=True, near_mult=1.0, near_deg=0.0, fire_out=None, pitch_deadband=0.0, step_w=None,
+                      mid_mult=1.0, mid_deg=0.0):
     """Copy the delayed oracle in full (lab[..., 9:13] = yaw turn deg, view-pitch turn deg, fire, valid): soft two-bin
     cross-entropy on the yaw and pitch heads plus cross-entropy on the attack head, averaged over valid steps
     (valid = both players alive, enemy on screen or not). Returns (loss, stats).
@@ -841,6 +880,11 @@ def teacher_loss_soft(lg, lab, fire_head=True, near_mult=1.0, near_deg=0.0, fire
     if near_mult != 1.0 and near_deg > 0:
         near = (torch.hypot(lab[..., 9].reshape(-1), lab[..., 10].reshape(-1)) < near_deg).float()
         per = per * (1.0 + (near_mult - 1.0) * near)
+    if mid_mult != 1.0 and mid_deg > near_deg:
+        # --teacher-mid-*: corrections between near_deg and mid_deg (the crosshair trails a moving target, or sits a few
+        # degrees off) weigh mid_mult times: closing them in one or two steps instead of creeping
+        e = torch.hypot(lab[..., 9].reshape(-1), lab[..., 10].reshape(-1))
+        per = per * (1.0 + (mid_mult - 1.0) * ((e >= near_deg) & (e < mid_deg)).float())
     fce = F.cross_entropy(la, fire, reduction="none")
     if fire_out is not None:
         fire_out.append((fce * valid).sum() / n)
@@ -1395,6 +1439,25 @@ def main():
                     help="learning-rate multiplier for the privileged critic head (--priv-critic)")
     ap.add_argument("--duel-roam-frac", type=float, default=0.0,
                     help="real duels: share of rounds played against an untouched roaming YaPB bot (mode 'normal'). 0 = off")
+    ap.add_argument("--fovea-stack", type=int, default=0,
+                    help="2 = the vision tower also sees the previous frame's crosshair crop (zero-init on resume; 0 = as saved)")
+    ap.add_argument("--vel", type=float, default=0.0,
+                    help="coef of the training-only enemy-velocity head (bearing rate in deg/step from the delayed frames; 0 = off)")
+    ap.add_argument("--kill-speed-bonus", type=float, default=0.0,
+                    help="a kill pays this x max(0, 1 - t / --kill-speed-window) extra, t = s since first sight (duel) / round start (arena)")
+    ap.add_argument("--kill-speed-window", type=float, default=2.0)
+    ap.add_argument("--teacher-lead", type=float, default=0.0,
+                    help="with --teacher-present: the aim teacher leads a moving enemy by this many agent steps")
+    ap.add_argument("--teacher-dz", type=float, default=0.0, help="the aim teacher aims this many units above the chest point")
+    ap.add_argument("--teacher-mid-mult", type=float, default=1.0,
+                    help="weight of teacher steps whose wanted turn is between --teacher-near-deg and --teacher-mid-deg")
+    ap.add_argument("--teacher-mid-deg", type=float, default=0.0)
+    ap.add_argument("--strafe-frac", type=float, default=0.0,
+                    help="aim arena: share of the non-passive rounds against the scripted strafing shooter (never counted)")
+    ap.add_argument("--strafe-diffs", default="", help="difficulties of the strafing shooter drawn per round, e.g. 0,1,2")
+    ap.add_argument("--strafe-max-dist", type=float, default=0.0, help="max distance of strafing-shooter rounds (0 = the stage's)")
+    ap.add_argument("--peek-jiggle", type=float, default=0.0,
+                    help="real duels: share of the scripted peeker's peeks that strafe back and forth while out")
     ap.add_argument("--duel-diff-mix", default="",
                     help="real duels: comma list of YaPB difficulties dealt round-robin per side across duel workers, e.g. 0,2,3,4")
     a = ap.parse_args()
@@ -1442,7 +1505,7 @@ def main():
         ra = resume["args"]
         hw, chans, fovea = tuple(ra["hw"]), tuple(ra["chans"]), int(ra["fovea"])
         model = build_resumed_policy(resume, a.act_hist, a.aux_now, a.loc, a.selfloc, a.startend,
-                                     move_hist=a.move_hist, priv_dim=priv_dim)
+                                     move_hist=a.move_hist, priv_dim=priv_dim, vel=a.vel, fovea_stack=a.fovea_stack)
     elif a.act_hist or a.aux_now or a.loc or a.selfloc or a.move_hist or priv_dim:
         model = Policy(in_hw=hw, chans=chans, fovea=fovea, act_hist=a.act_hist, aux_now=bool(a.aux_now), loc=bool(a.loc),
                        selfloc=bool(a.selfloc), startend=bool(a.startend), move_hist=a.move_hist, priv_dim=priv_dim)
@@ -1456,7 +1519,9 @@ def main():
         init_move_heads(model, mh, a.move_init_p0)
     nav_on = a.nav_coef > 0 or a.selfloc > 0
     assert not (nav_on and a.collect == "remote"), "--nav-coef/--selfloc need local games"
-    n_labels = N_LABELS + (N_NAV if nav_on else 0) + (1 if a.teacher_delay_mult != 1.0 else 0)  # +1: round delay column
+    assert not a.vel or resume is not None, "--vel needs --resume"
+    vel0 = N_LABELS + (N_NAV if nav_on else 0)  # --vel: its 6 label columns start here
+    n_labels = vel0 + (6 if a.vel else 0) + (1 if a.teacher_delay_mult != 1.0 else 0)  # +1: round delay column
     model.to(dev)
     if a.res:
         res = tuple(int(x) for x in a.res.lower().split("x"))
@@ -1465,6 +1530,7 @@ def main():
     else:
         res = (320, 240)
     model_args = dict(hw=list(hw), chans=list(chans), fovea=fovea, active_heads=heads, res=list(res), act_hist=K,
+                      fovea_stack=int(model.fovea_stack),
                       move_hist=bool(model.move_hist), priv_dim=int(model.priv_dim),
                       loc=hasattr(model, "loc"), selfloc=hasattr(model, "selfloc"), startend=hasattr(model, "startend"))
     prior = None
@@ -1487,7 +1553,8 @@ def main():
         (list(model.aux_now.parameters()) if hasattr(model, "aux_now") else []) + \
         (list(model.selfloc.parameters()) if hasattr(model, "selfloc") else []) + \
         (list(model.startend.parameters()) if hasattr(model, "startend") else []) + \
-        (list(model.priv_val.parameters()) if hasattr(model, "priv_val") else [])
+        (list(model.priv_val.parameters()) if hasattr(model, "priv_val") else []) + \
+        (list(model.vel.parameters()) if hasattr(model, "vel") else [])
     wopt = torch.optim.Adam(warm_params, lr=1e-3)
 
     stages = curriculum_stages(delay_ramp=a.delay_ramp or None)
@@ -1579,6 +1646,26 @@ def main():
         rewards["priv_critic"] = True
     if a.duel_roam_frac > 0:
         rewards["duel_roam_frac"] = a.duel_roam_frac
+    # lethal phase (2026-11-30); only present when switched on
+    if a.vel:
+        rewards["vel"] = True
+    if model.fovea_stack > 1:
+        rewards["fovea_stack"] = model.fovea_stack
+    if a.kill_speed_bonus:
+        rewards["kill_speed_bonus"] = a.kill_speed_bonus
+        rewards["kill_speed_window"] = a.kill_speed_window
+    if a.teacher_lead:
+        rewards["teacher_lead"] = a.teacher_lead
+    if a.teacher_dz:
+        rewards["teacher_dz"] = a.teacher_dz
+    if a.strafe_frac > 0:
+        rewards["strafe_frac"] = a.strafe_frac
+        if a.strafe_diffs:
+            rewards["strafe_diffs"] = [int(x) for x in a.strafe_diffs.split(",") if x.strip()]
+        if a.strafe_max_dist > 0:
+            rewards["strafe_max_dist"] = a.strafe_max_dist
+    if a.peek_jiggle > 0:
+        rewards["peek_jiggle"] = a.peek_jiggle
     diff_mix = parse_duel_diff_mix(a.duel_diff_mix)
     sides = [x.strip() for x in a.sides.split(",") if x.strip()]
     assert all(x in ("T", "CT") for x in sides), "--sides takes T and/or CT"
@@ -1632,6 +1719,7 @@ def main():
     nc = collections.deque(maxlen=200)   # share of current-stage rounds ended as no-contest
     dly = collections.deque(maxlen=200)  # randomised-delay rounds (0 ms stages), tracked separately
     psv = collections.deque(maxlen=200)  # --passive-frac rounds, tracked separately
+    stf = collections.deque(maxlen=200)  # --strafe-frac rounds (strafing shooter), tracked separately
     passes = 0    # consecutive windows that cleared the pass mark
     all_eps = 0
     t0 = time.time()
@@ -1668,6 +1756,7 @@ def main():
                                          diff=e.get("diff"), first_hit=e.get("first_hit"),
                                          first_shot=e.get("first_shot"),
                                          switch=bool(e.get("switch")), passive=bool(e.get("passive")),
+                                         strafer=bool(e.get("strafer")), time=round(float(e.get("time", 0.0)), 2),
                                          no_contest=bool(e.get("no_contest")))) + "\n")
             ep_log.flush()
         if e.get("duel"):  # real duels never count for the aim-arena curriculum
@@ -1681,6 +1770,9 @@ def main():
                 duel_norm[sd].append(e)
             if (st["bot"] == "camp") == bool(e["camp"]):
                 duel_new[sd] += 1
+            return
+        if e.get("strafer"):  # --strafe-frac round (scripted strafing shooter): tracked, never counted
+            stf.append(e); all_eps += 1
             return
         if not e.get("passive") and not e.get("no_contest") and not e.get("delayed") and not e.get("rehearsal"):
             arena_side[sd].append(e)
@@ -1905,6 +1997,26 @@ def main():
                         nloss = aux_loss(ax[..., 3:6].float(), AUX[j][..., 3:6])
                         xloss = xloss + (a.aux_now / max(a.aux, 1e-8)) * nloss  # (xloss is multiplied by a.aux below)
                         stats["aux_now"].append(nloss.item())
+                    if a.vel and hasattr(model, "vel"):  # enemy bearing rate (deg/step x 2), over valid steps
+                        vl_lab = AUX[j][..., vel0:vel0 + 6]   # [0:3] now, [3:6] in the seen frame
+                        vv, vs = vl_lab[..., 2], vl_lab[..., 5]
+                        vt = (vl_lab[..., :2] * 2.0).clamp(-6.0, 6.0)
+                        vts = (vl_lab[..., 3:5] * 2.0).clamp(-6.0, 6.0)
+                        vper = F.smooth_l1_loss(ax[..., -2:].float(), vt, reduction="none").sum(-1)
+                        vpers = F.smooth_l1_loss(ax[..., -4:-2].float(), vts, reduction="none").sum(-1)
+                        vel_loss = (vper * vv).sum() / vv.sum().clamp(min=1.0) + (vpers * vs).sum() / vs.sum().clamp(min=1.0)
+                        with torch.no_grad():
+                            ms = vs * (vl_lab[..., 3].abs() > 0.2).float()
+                            if ms.sum() > 0:
+                                stats["vel_seen_err"].append((((ax[..., -4].float() / 2.0 - vl_lab[..., 3]).abs() * ms).sum() / ms.sum()).item())
+                                stats["vel_seen_abs"].append(((vl_lab[..., 3].abs() * ms).sum() / ms.sum()).item())
+                        xloss = xloss + (a.vel / max(a.aux, 1e-8)) * vel_loss  # (xloss is multiplied by a.aux below)
+                        stats["vel"].append(vel_loss.item())
+                        with torch.no_grad():  # mean abs error in deg/step on steps where the enemy really moves across
+                            mv = vv * (vl_lab[..., 0].abs() > 0.2).float()
+                            if mv.sum() > 0:
+                                stats["vel_err_moving"].append((((ax[..., -2].float() / 2.0 - vl_lab[..., 0]).abs() * mv).sum() / mv.sum()).item())
+                                stats["vel_abs_moving"].append(((vl_lab[..., 0].abs() * mv).sum() / mv.sum()).item())
                     if warm:
                         wopt.zero_grad(set_to_none=True)
                         (vloss + a.aux * xloss + (a.selfloc * sl_loss if sl_loss is not None else 0.0)).backward()
@@ -1941,7 +2053,8 @@ def main():
                             sw = (1.0 + (a.teacher_delay_mult - 1.0) * (AUX[j][..., -1] > 0).float()) if a.teacher_delay_mult != 1.0 else None
                             tl, tst = teacher_loss_soft(lg.float(), AUX[j], fire_head=not a.teacher_aim_only,
                                                         near_mult=a.teacher_near_mult, near_deg=a.teacher_near_deg,
-                                                        fire_out=fire_out, pitch_deadband=a.teacher_pitch_deadband, step_w=sw)
+                                                        fire_out=fire_out, pitch_deadband=a.teacher_pitch_deadband, step_w=sw,
+                                                        mid_mult=a.teacher_mid_mult, mid_deg=a.teacher_mid_deg)
                             for key, val in tst.items():
                                 stats[key].append(val)
                             if fire_out:
@@ -2087,6 +2200,13 @@ def main():
                        **({"kill_passive": float(np.mean([e["kills"] > 0 for e in psv])),
                            "kill_passive_long": float(np.mean([e["kills"] > 0 for e in psv if e["dist"] >= 1050]))
                            if any(e["dist"] >= 1050 for e in psv) else None} if psv else {}),
+                       **({"kill_strafer": float(np.mean([e["kills"] > 0 for e in stf])),
+                           "strafer_kill_s": float(np.median([e["time"] for e in stf if e["kills"] > 0]))
+                           if any(e["kills"] > 0 for e in stf) else None, "strafer_n": len(stf)} if stf else {}),
+                       **({"passive_kill_s": float(np.median([e["time"] for e in psv if e["kills"] > 0]))}
+                          if any(e["kills"] > 0 for e in psv) else {}),
+                       **({"arena_kill_s": float(np.median([e["time"] for e in E if e["kills"] > 0]))}
+                          if any(e["kills"] > 0 for e in E) else {}),
                        **({"kill_long_1050": float(np.mean([e["kills"] > 0 for e in E if e["dist"] >= 1050]))}
                           if any(e["dist"] >= 1050 for e in E) else {}),
                        **{f"kill_{b}": float(np.mean([e["kills"] > 0 for e in E if band_of(e["dist"]) == b]))

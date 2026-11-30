@@ -121,6 +121,26 @@ class CS16Env(gym.Env):
         self.first_shot_window = 0.8
         self.first_shot_deg = 3.0
         self.first_shot_speed = 100.0
+        # training only (lethal phase, 2026-11-30): a kill pays kill_speed_bonus * max(0, 1 - t / kill_speed_window) on top of
+        # the kill reward, t = seconds from first line of sight (real duel) or from the round start (arena). 0 = off.
+        self.kill_speed_bonus = 0.0
+        self.kill_speed_window = 2.0
+        # training labels only: the aim teacher LEADS a moving enemy by teacher_lead agent steps (its bearing's change over
+        # the last step, extrapolated: where the enemy will be when this step's turn has been made) and aims teacher_dz
+        # units above the chest point (toward the head: one rifle hit there kills). Both 0 = the old label.
+        self.teacher_lead = 0.0
+        self.teacher_dz = 0.0
+        # aim arena, bot level 4 = the STRAFING SHOOTER (scripted, cs16env/peeker.py StrafeShooter): strafes left/right like
+        # level 1 (with human stop-and-shoot pauses), aims by script (reaction time, turn rate, error by strafe_diff) and
+        # fires single taps through the engine's cs2ai_fire. strafe_diffs: difficulties drawn per round.
+        self.strafe_diffs = (0, 1, 2)
+        self.strafe_speed = (150.0, 250.0)
+        self.strafe_stop_p = 0.5        # chance of a stop at each change of direction...
+        self.strafe_stop_s = (0.2, 0.6)  # ...and how long it stands (it only shoots while standing)
+        self._shooter = None
+        # real duel, scripted peeker: share of peeks that JIGGLE (strafe back and forth along the peek edge while holding
+        # the angle) instead of standing still. 0 = off (default).
+        self.peek_jiggle = 0.0
         self._acquired_t = None
         self._first_los_t = None
         self._first_hit_t = None
@@ -593,6 +613,9 @@ class CS16Env(gym.Env):
                        capture=(i == self.repeat - 1), cmd=cmd)
             r, died, killed = self._account(s)
             reward += r
+            if killed and self.kill_speed_bonus:
+                t_ref_k = self._first_los_t if (self.aim_terms_los_only and self._first_los_t is not None) else self._ep_start
+                reward += self.kill_speed_bonus * max(0.0, 1.0 - max(0.0, s.time - t_ref_k) / self.kill_speed_window)
             if (died and self.scn.end_on_death) or (killed and self.scn.end_on_kill):
                 terminated = True
         if (self.route_shaping or self.still_cost) and self.nav is not None and self._me(s).alive:
@@ -676,7 +699,7 @@ class CS16Env(gym.Env):
     def _apply_bot_level(self):
         if self._bot_level_applied == self.bot_level:
             return
-        freeze, ignore = {0: (1, 1), 1: (1, 1), 2: (1, 0)}.get(self.bot_level, (0, 0))
+        freeze, ignore = {0: (1, 1), 1: (1, 1), 2: (1, 0), 4: (1, 1)}.get(self.bot_level, (0, 0))
         self.bridge.command(f"yb_freeze_bots {freeze}; yb_ignore_enemies {ignore}")
         self._bot_level_applied = self.bot_level
 
@@ -792,7 +815,7 @@ class CS16Env(gym.Env):
                          look_point=MAP_SIDES[self.scn.map][mine], move_after=(1e9, 1e9) if fixed else self.hold_move_after)
         else:
             pk = Peeker(self._side_graph, L["line_y"], L["toward"], self.np_random, difficulty=self.scn.bot_difficulty,
-                        look_point=MAP_SIDES[self.scn.map][mine])
+                        look_point=MAP_SIDES[self.scn.map][mine], jiggle=self.peek_jiggle)
         p = pk.reset(np.array(self._me(s).origin))
         self._peeker = pk
         self._camp = dict(bot=bot, mode="peek", kind=self.duel_bot_mode, hp=100, unfreezes=0, homes=0, vis_steps=0, live_steps=0,
@@ -1049,6 +1072,15 @@ class CS16Env(gym.Env):
         if past[5] > 0 and self._me(s).alive:
             dy = (float(past[3]) - s.viewangles[1] + 180.0) % 360.0 - 180.0
             dp = float(past[4]) - s.viewangles[0]
+            if self.teacher_lead and self.teacher_present and len(q) >= 2 and q[-2][5] > 0:
+                # lead: the enemy's bearing moved (wy, wp) degrees over the last step; aim where it will be after this one
+                wy = (float(now[3]) - float(q[-2][3]) + 180.0) % 360.0 - 180.0
+                wp = float(now[4]) - float(q[-2][4])
+                if abs(wy) < 8.0 and abs(wp) < 8.0:  # (a teleport between rounds / a leash jump is not a velocity)
+                    dy += self.teacher_lead * wy
+                    dp += self.teacher_lead * wp
+            if self.teacher_dz:  # aim above the chest point (engine: positive pitch = down)
+                dp -= math.degrees(math.atan2(self.teacher_dz, max(float(past[6]), 1.0)))
             out[3] = int(np.argmin(np.abs(YAW_TABLE - dy)))
             out[4] = int(np.argmin(np.abs(-PITCH_TABLE - dp)))  # the env turns the view pitch by -PITCH_TABLE[a1]
             out[5] = float(past[2] > 0)
@@ -1157,7 +1189,8 @@ class CS16Env(gym.Env):
         yaw += mag if self.np_random.random() < 0.5 else -mag
         pitch = float(np.clip(pitch + self.np_random.uniform(-off, off) / 4, -60, 60))
         self._ep_offset = mag
-        if self.bot_level == 1:
+        self._shooter = None
+        if self.bot_level in (1, 4):
             path = self._strafe_path(a, e)
             if path is None:  # no usable strafe path here: try another spawn pair
                 self._strafe_retry = getattr(self, "_strafe_retry", 0) + 1
@@ -1166,10 +1199,15 @@ class CS16Env(gym.Env):
             self._strafe_retry = 0
             if path is not None:
                 lo, hi, u = path
-                spd = float(self.np_random.uniform(120.0, 220.0))
+                shoot = self.bot_level == 4
+                spd = float(self.np_random.uniform(*(self.strafe_speed if shoot else (120.0, 220.0))))
                 self._strafe = dict(bot=bot, c=e.copy(), u=u, lo=lo, hi=hi, pos=0.0,
                                     vel=spd * (1 if self.np_random.random() < 0.5 else -1), face=yaw + 180.0,
-                                    left=float(self.np_random.uniform(0.3, 0.8)))
+                                    left=float(self.np_random.uniform(0.3, 0.8)), spd=spd, stop=0.0, shoot=shoot)
+                if shoot:
+                    from .peeker import StrafeShooter
+                    diff = int(self.strafe_diffs[int(self.np_random.integers(len(self.strafe_diffs)))])
+                    self._shooter = StrafeShooter(e.copy(), yaw + 180.0, self.np_random, difficulty=diff)
         b.step(cmd=f"cs2ai_place {me} {a[0]:.1f} {a[1]:.1f} {a[2]:.1f} {pitch:.2f} {yaw:.2f} 100", capture=False)
         b.step(cmd=f"cs2ai_place {bot} {e[0]:.1f} {e[1]:.1f} {e[2]:.1f} 0 {yaw + 180:.2f} 100", capture=False)
         for _ in range(3):
@@ -1315,16 +1353,37 @@ class CS16Env(gym.Env):
         if st is None:
             return ""
         dt = self.tick
-        st["pos"] += st["vel"] * dt
-        st["left"] -= dt
+        if st.get("stop", 0.0) > 0:  # (level 4) standing still for a moment, like a player who stops to shoot
+            st["stop"] -= dt
+        else:
+            st["pos"] += st["vel"] * dt
+            st["left"] -= dt
         if st["pos"] <= st["lo"] or st["pos"] >= st["hi"] or st["left"] <= 0:  # change direction like an AD strafe
             st["pos"] = float(np.clip(st["pos"], st["lo"], st["hi"]))
             st["vel"] = -st["vel"] if st["left"] > 0 or self.np_random.random() < 0.8 else st["vel"]
             if st["pos"] in (st["lo"], st["hi"]):
                 st["vel"] = abs(st["vel"]) * (1 if st["pos"] == st["lo"] else -1)
-            st["left"] = float(self.np_random.uniform(0.3, 0.8))
+            if st.get("shoot"):
+                st["left"] = float(self.np_random.uniform(0.25, 0.9))
+                if self.np_random.random() < self.strafe_stop_p:
+                    st["stop"] = float(self.np_random.uniform(*self.strafe_stop_s))
+                    if self._shooter is not None:
+                        self._shooter.new_error()
+            else:
+                st["left"] = float(self.np_random.uniform(0.3, 0.8))
         p = st["c"] + st["pos"] * st["u"]
-        return f"cs2ai_place {st['bot']} {p[0]:.1f} {p[1]:.1f} {p[2]:.1f} 0 {st['face']:.1f}"
+        sh = self._shooter
+        if sh is None:
+            return f"cs2ai_place {st['bot']} {p[0]:.1f} {p[1]:.1f} {p[2]:.1f} 0 {st['face']:.1f}"
+        s = self.bridge.state
+        m = self._me(s)
+        if not (m.alive and s.players[st["bot"]].alive):
+            return ""
+        pitch, yaw, fire = sh.tick(dt, p, np.array(m.origin, np.float64) + (0.0, 0.0, 10.0), can_fire=st["stop"] > 0)
+        cmd = f"cs2ai_place {st['bot']} {p[0]:.1f} {p[1]:.1f} {p[2]:.1f} {pitch:.2f} {yaw:.2f}"
+        if fire:
+            cmd += f";cs2ai_fire {st['bot']} 2 {pitch:.2f} {yaw:.2f}"
+        return cmd
 
     @staticmethod
     def _pocket_points(e, rot=0.0):
@@ -1498,8 +1557,41 @@ class CS16Env(gym.Env):
             d["nav_ext"] = self._nav_ext(s, ext)
         return d
 
+    def _vel_now(self, s):
+        """Training-only label: [0:3] (yaw, pitch) change of the nearest enemy's bearing over the last agent step, in degrees
+        per step, and a valid flag (both alive at both steps, no teleport): what a tracker has to infer; [3:6] the same
+        for the delayed frame the policy sees. Never observed by the policy."""
+        out = np.zeros(6, np.float32)
+        q = getattr(self, "_aux_queue", None)
+        if not q:
+            return out
+        if getattr(self, "_vel_ep", None) != getattr(self, "_ep_start", None):  # a new round: forget the old bearings
+            self._vel_q = collections.deque(maxlen=self.delay_steps + 2)
+            self._vel_ep = getattr(self, "_ep_start", None)
+        vq = self._vel_q
+        vq.append(q[-1])
+        if not self._me(s).alive:
+            return out
+
+        def rate(new, old):
+            if new[5] <= 0 or old[5] <= 0:
+                return None
+            wy = (float(new[3]) - float(old[3]) + 180.0) % 360.0 - 180.0
+            wp = float(new[4]) - float(old[4])
+            return None if (abs(wy) >= 8.0 or abs(wp) >= 8.0) else (wy, wp)
+        if len(vq) >= 2:
+            r = rate(vq[-1], vq[-2])
+            if r is not None:
+                out[0:3] = (r[0], r[1], 1.0)
+        if len(vq) == vq.maxlen:  # [3:6] the same rate in the frame the policy SEES now (fully visible in its frames)
+            r = rate(vq[1], vq[0])
+            if r is not None:
+                out[3:6] = (r[0], r[1], 1.0)
+        return out
+
     def _info_base(self, s, me, ext):
         return {
+            "vel_now": self._vel_now(s),
             "time": s.time - getattr(self, "_ep_start", s.time),
             "kills": getattr(self, "_kills", 0),
             "deaths": getattr(self, "_deaths", 0),

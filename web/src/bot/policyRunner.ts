@@ -25,6 +25,8 @@ export interface ModelMeta {
   ex_interp: number;
   hw: [number, number];
   fovea: number;
+  /** 2 = the model also sees the previous decision step's crosshair crop (6 channels); absent/1 = one frame. */
+  fovea_stack?: number;
   res: [number, number];
   act_hist: number;
   move_hist: boolean;
@@ -62,6 +64,7 @@ export class PolicyRunner {
   private mask: boolean[] = [];
   private delaySteps = 4;
   private obsQueue: DelayedObs[] = [];
+  private prevFovea: Uint8Array | null = null;
   private hist!: Float32Array;
   private mhist!: Float32Array;
   private hState!: Float32Array;
@@ -148,6 +151,7 @@ export class PolicyRunner {
     this.hState = new Float32Array(H);
     this.cState = new Float32Array(H);
     this.obsQueue = [];
+    this.prevFovea = null;
   }
 
   private extractViews(srcCanvas: HTMLCanvasElement): DelayedObs {
@@ -193,9 +197,27 @@ export class PolicyRunner {
     const F = Math.max(1, this.meta.fovea);
     const H = this.meta.hidden;
 
+    // Two-frame models: per pixel [this step's r,g,b, the previous step's r,g,b] (the same crop twice on the first
+    // step after a reset), exactly as train/eval_agent.py (TorchAgent) stacks them.
+    const stack = Math.max(1, this.meta.fovea_stack ?? 1);
+    let foveaIn = delayed.fovea;
+    if (stack > 1) {
+      const prev = this.prevFovea ?? delayed.fovea;
+      foveaIn = new Uint8Array(F * F * 6);
+      for (let i = 0, j = 0; i < F * F * 3; i += 3, j += 6) {
+        foveaIn[j] = delayed.fovea[i];
+        foveaIn[j + 1] = delayed.fovea[i + 1];
+        foveaIn[j + 2] = delayed.fovea[i + 2];
+        foveaIn[j + 3] = prev[i];
+        foveaIn[j + 4] = prev[i + 1];
+        foveaIn[j + 5] = prev[i + 2];
+      }
+      this.prevFovea = delayed.fovea;
+    }
+
     const feeds: Record<string, ort.Tensor> = {
       periph: new ort.Tensor("uint8", delayed.periph, [1, pH, pW, 3]),
-      fovea: new ort.Tensor("uint8", delayed.fovea, [1, F, F, 3]),
+      fovea: new ort.Tensor("uint8", foveaIn, [1, F, F, 3 * stack]),
       hist: new ort.Tensor("float32", this.hist, [1, this.hist.length]),
       mhist: new ort.Tensor("float32", this.mhist, [1, this.mhist.length]),
       h_in: new ort.Tensor("float32", this.hState, [1, 1, H]),

@@ -30,7 +30,8 @@ class SingleStepPolicyONNX(nn.Module):
 
     Inputs:
       periph: uint8  [1, H, W, 3]       (default 120x160x3 RGB)
-      fovea:  uint8  [1, F, F, 3]       (default 80x80x3 RGB)
+      fovea:  uint8  [1, F, F, 3*S]     (default 80x80x3 RGB; S = fovea_stack: with S = 2 the last 3 channels are the
+                                         previous decision step's crop, the same crop again on a round's first step)
       hist:   float32 [1, 3*K]          (last K actions: yaw/48, pitch/16, attack)
       mhist:  float32 [1, 2*K]          (last K move keys: fwd_sign, side_sign; zeros if unused)
       h_in:   float32 [1, 1, hidden]
@@ -93,7 +94,8 @@ def export_checkpoint(
     active_heads = list(a.get("active_heads") or HEADS)
 
     # Strictly inference-only Policy: never instantiate priv_val / aux_now / loc / selfloc / startend
-    policy = Policy(in_hw=hw, chans=chans, fovea=fovea, act_hist=K, move_hist=move_hist).eval()
+    stack = int(a.get("fovea_stack", 1)) if fovea else 1
+    policy = Policy(in_hw=hw, chans=chans, fovea=fovea, act_hist=K, move_hist=move_hist, fovea_stack=stack).eval()
     policy.load_state_dict(
         {k: v.float() if v.is_floating_point() else v for k, v in ck["model"].items()},
         strict=False,
@@ -101,7 +103,7 @@ def export_checkpoint(
     wrapper = SingleStepPolicyONNX(policy).eval()
 
     periph_dummy = torch.zeros(1, hw[0], hw[1], 3, dtype=torch.uint8)
-    fovea_dummy = torch.zeros(1, max(1, fovea), max(1, fovea), 3, dtype=torch.uint8)
+    fovea_dummy = torch.zeros(1, max(1, fovea), max(1, fovea), 3 * stack, dtype=torch.uint8)
     hist_dummy = torch.zeros(1, max(1, 3 * K), dtype=torch.float32)
     mhist_dummy = torch.zeros(1, max(1, 2 * K), dtype=torch.float32)
     h_dummy = torch.zeros(1, 1, policy.hidden, dtype=torch.float32)
@@ -181,6 +183,7 @@ def export_checkpoint(
         "ex_interp": float(ex_interp),
         "hw": list(hw),
         "fovea": fovea,
+        "fovea_stack": stack,
         "res": list(res),
         "act_hist": K,
         "move_hist": move_hist,

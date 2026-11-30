@@ -105,10 +105,56 @@ class _Aimer:
         self.pitch += dp
 
 
+class StrafeShooter(_Aimer):
+    """View and trigger of the aim arena's STRAFING SHOOTER (CS16Env bot level 4): the env moves the body along its strafe
+    path; this aims at the player's chest like the peeker (reaction time, limited turn rate, fixed error by difficulty)
+    and fires single taps while on target (bursts of FIRE_BURST s, `pause` s apart; a human-like tap cadence).
+    Reaction counts from the round start (the enemy is in view from the first frame)."""
+
+    PAUSE = {0: (0.22, 0.34), 1: (0.18, 0.28), 2: (0.14, 0.22), 3: (0.12, 0.18), 4: (0.10, 0.16)}
+    # reaction from the round start (s): a person's reaction plus the time to bring the rifle round
+    REACT = {0: (0.45, 0.75), 1: (0.38, 0.62), 2: (0.32, 0.5), 3: (0.26, 0.4), 4: (0.2, 0.32)}
+
+    def __init__(self, pos, yaw, rng, difficulty=0):
+        self.rng = rng
+        self.pos = np.asarray(pos, np.float64).copy()
+        self.yaw, self.pitch = float(yaw) % 360.0, 0.0
+        self.t = 0.0
+        self.look_point = None
+        self.seen_t = None
+        self.aim_off = (0.0, 0.0)
+        self._aim_init(difficulty)
+        self.react = self.REACT.get(int(difficulty), self.REACT[0])
+        self.head_dz = 0.0
+        self.pause = float(rng.uniform(*self.PAUSE.get(int(difficulty), self.PAUSE[0])))
+        self.shots = 0
+
+    def new_error(self):
+        """A fresh settled aim error (drawn at every stop: each stop-and-shoot is a new attempt)."""
+        e = self.err
+        self.aim_off = (float(self.rng.uniform(-e, e)), float(self.rng.uniform(-e, e)) / 2)
+
+    def tick(self, dt, pos, player_chest, can_fire=True):
+        """One engine tick with the body at `pos`. Returns (pitch, yaw, fire now). can_fire False = moving: a rifle
+        cannot hit on the run, so like a player it only shoots while it stands (the env's stop-and-shoot pauses)."""
+        self.t += dt
+        self.pos = np.asarray(pos, np.float64)
+        self._view(dt, player_chest, True)
+        if not (self.on_target and can_fire):
+            self.fire_t = 0.0
+            return self.pitch, self.yaw, False
+        self.fire_t += dt
+        fire = (self.fire_t % (FIRE_BURST + self.pause)) < FIRE_BURST
+        self.shots += int(fire)
+        return self.pitch, self.yaw, fire
+
+
 class Peeker(_Aimer):
-    def __init__(self, graph, line_y, toward, rng, difficulty=0, margin=20.0, area_depth=420.0, look_point=None):
+    def __init__(self, graph, line_y, toward, rng, difficulty=0, margin=20.0, area_depth=420.0, look_point=None, jiggle=0.0):
         self.g = graph
         self.rng = rng
+        self.jiggle = float(jiggle)   # share of peeks that strafe back and forth along the peek edge while holding
+        self.jig = None
         self.line_y, self.toward = float(line_y), float(toward)
         lab = components(graph.n, graph.edges)
         main = np.bincount(lab).argmax()
@@ -168,6 +214,7 @@ class Peeker(_Aimer):
             d = self.look_point - self.pos
             self.yaw = math.degrees(math.atan2(d[1], d[0])) + float(self.rng.uniform(-25, 25))
         self.phase, self.t_phase = "wait", float(self.rng.uniform(0.3, 2.0))
+        self.jig = None
         self.legs = []          # remaining points to walk through
         self.speed = 200.0
         self.peek = None        # (cover node, peek node) of the current cycle
@@ -226,12 +273,23 @@ class Peeker(_Aimer):
             self.t_phase -= dt
             if self.t_phase <= 0:
                 self.phase = "out"
+        if self.phase == "hold" and self.jig is not None and not self.deadly:
+            # JIGGLE: strafe back and forth along the walk-tested edge peek spot -> cover spot (stays in the own area)
+            j = self.jig
+            j["s"] += j["v"] * dt
+            j["left"] -= dt
+            if j["s"] <= 0.0 or j["s"] >= j["A"] or j["left"] <= 0:
+                j["s"] = float(np.clip(j["s"], 0.0, j["A"]))
+                j["v"] = abs(j["v"]) * (1 if j["s"] <= 0.0 else -1 if j["s"] >= j["A"] else -np.sign(j["v"]))
+                j["left"] = float(self.rng.uniform(0.25, 0.8))
+            self.pos = j["p0"] + j["u"] * j["s"]
         if self.phase in ("wait", "hold"):
             self.t_phase -= dt
             if self.t_phase <= 0:
                 if self.phase == "hold" and self.peek is not None:
                     self.legs = [self.g.nodes[self.peek[0]].copy()]
                     self.phase = "back"
+                    self.jig = None
                 else:
                     self._start_cycle(player_pos, los)
         if self.phase == "jumpcheck" and self.jump_verdict is not None:
@@ -265,6 +323,14 @@ class Peeker(_Aimer):
                 self.node = self.g.nearest(self.pos)
                 if self.phase == "out":
                     self.phase, self.t_phase = "hold", float(self.rng.uniform(0.3, 1.3))
+                    self.jig = None
+                    if self.jiggle > 0 and self.peek is not None and self.rng.random() < self.jiggle:
+                        d = self.g.nodes[self.peek[0]] - self.pos
+                        L = float(np.linalg.norm(d))
+                        if L > 40.0:
+                            self.jig = dict(p0=self.pos.copy(), u=d / L, A=min(0.7 * L, 90.0), s=0.0,
+                                            v=float(self.rng.uniform(150.0, 250.0)), left=float(self.rng.uniform(0.25, 0.8)))
+                            self.t_phase = float(self.rng.uniform(1.0, 2.5))  # a jiggle peek stays out longer
                 elif self.phase == "back":
                     self.stats["peeks"] += 1
                     self.phase, self.t_phase = "wait", float(self.rng.uniform(0.8, 3.0))

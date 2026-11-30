@@ -39,7 +39,7 @@ class _Stage(nn.Module):
 
 class Policy(nn.Module):
     def __init__(self, in_hw=(120, 160), chans=(32, 64, 64), hidden=512, fovea=0, fovea_chans=(16, 32, 32), act_hist=0, aux_now=False,
-                 loc=False, selfloc=False, startend=False, move_hist=False, priv_dim=0):
+                 loc=False, selfloc=False, startend=False, move_hist=False, priv_dim=0, vel=False, fovea_stack=1):
         super().__init__()
         self.in_hw = tuple(in_hw)
         self.fovea = int(fovea)
@@ -52,10 +52,15 @@ class Policy(nn.Module):
         self.cnn = self._tower(chans)
         with torch.no_grad():
             n = self.cnn(torch.zeros(1, 3, *in_hw)).numel()
+        # optional (--fovea-stack 2, 2026-12-01): the crosshair crop of this frame AND of the frame before it (6 channels),
+        # so the enemy's motion across the view is visible to the vision tower itself (classic frame stacking). Leading a
+        # moving target under a reaction delay needs its velocity; the LSTM alone did not learn it from single frames.
+        # The extra channels start at zero weight (grow_fovea_stack), so a resumed checkpoint acts exactly as before.
+        self.fovea_stack = int(fovea_stack) if self.fovea else 1
         if self.fovea:  # second, smaller tower on the sharp crosshair crop
-            self.fcnn = self._tower(fovea_chans)
+            self.fcnn = self._tower(fovea_chans, cin=3 * self.fovea_stack)
             with torch.no_grad():
-                n += self.fcnn(torch.zeros(1, 3, self.fovea, self.fovea)).numel()
+                n += self.fcnn(torch.zeros(1, 3 * self.fovea_stack, self.fovea, self.fovea)).numel()
         self.fc = nn.Linear(n, hidden)
         self.lstm = nn.LSTM(hidden, hidden, batch_first=True)
         self.heads = nn.Linear(hidden, sum(NVEC))
@@ -102,9 +107,15 @@ class Policy(nn.Module):
             nn.init.zeros_(self.priv_val[-1].weight)
             nn.init.zeros_(self.priv_val[-1].bias)
 
+        if vel:
+            # optional training-only "how fast is the enemy moving across my view" head (--vel, 2026-12-01): its bearing's
+            # change in degrees per step (yaw, pitch), from the delayed frames; never used to act. Leading a moving target
+            # needs this, and the coarse aux_now loss alone did not teach it. Registered last: older checkpoints load unchanged.
+            self.vel = nn.Linear(hidden, 4)  # (seen-frame yaw, pitch rate; present yaw, pitch rate)
+
     @staticmethod
-    def _tower(chans):
-        stages, c = [], 3
+    def _tower(chans, cin=3):
+        stages, c = [], cin
         for co in chans:
             stages.append(_Stage(c, co))
             c = co
@@ -140,6 +151,18 @@ class Policy(nn.Module):
         if priv is not None and hasattr(self, "priv_val"):
             v = v + self.priv_val(torch.cat([h.detach(), priv.to(h.dtype)], -1)).squeeze(-1)
         return v
+
+    @staticmethod
+    def grow_fovea_stack(saved: dict, target: dict) -> dict:
+        """Saved weights -> a model with more stacked fovea frames: the first fovea convolution gets zero weights for the
+        added input channels (the older frames start with no influence)."""
+        k = "fcnn.0.conv.weight"
+        if k in saved and k in target and saved[k].shape[1] < target[k].shape[1] and saved[k].shape[0] == target[k].shape[0]:
+            w = saved[k]
+            pad = torch.zeros(w.shape[0], target[k].shape[1] - w.shape[1], *w.shape[2:], dtype=w.dtype)
+            saved = dict(saved)
+            saved[k] = torch.cat([w, pad], 1)
+        return saved
 
     def forward(self, frames: torch.Tensor, state=None, fovea: torch.Tensor | None = None, hist: torch.Tensor | None = None,
                 mhist: torch.Tensor | None = None, priv: torch.Tensor | None = None):

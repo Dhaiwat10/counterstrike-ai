@@ -36,10 +36,12 @@ class TorchAgent:
         self.K = int(a.get("act_hist", 0))  # policies trained with --act-hist see their own last K actions
         self.move_hist = bool(a.get("move_hist", False)) or any(k.startswith("move_in.") for k in ck["model"])
         # Note: priv_dim is intentionally never passed here — priv_val is training-only and never exists at eval/play.
+        self.stack = int(a.get("fovea_stack", 1))  # policies trained with --fovea-stack 2 also see the previous crosshair crop
         self.model = Policy(in_hw=self.hw, chans=tuple(a["chans"]), fovea=self.fovea, act_hist=self.K,
-                            move_hist=self.move_hist).to(self.dev).eval()
+                            move_hist=self.move_hist, fovea_stack=self.stack).to(self.dev).eval()
         self.model.load_state_dict({k: v.float() if v.is_floating_point() else v for k, v in ck["model"].items()},
                                    strict=False)  # ignore training-only heads (aux, priv_val, etc.)
+        self.prev_fov = None
         active = a.get("active_heads")
         self.mask = [h in active for h in HEADS] if active else [True] * len(HEADS)
         self.temp = temperature
@@ -54,12 +56,17 @@ class TorchAgent:
 
     def reset(self):
         self.state = None
+        self.prev_fov = None
         self.hist = torch.zeros(1, 1, 3 * self.K, device=self.dev) if self.K else None
         self.mhist = torch.zeros(1, 1, 2 * self.K, device=self.dev) if (self.K and self.move_hist) else None
 
     def logits(self, obs: np.ndarray) -> torch.Tensor:
         """One decision step: logits for this observation (advances the LSTM state)."""
         p, f = views_from_frame(obs, self.hw, self.fovea)
+        if self.stack > 1 and f is not None:  # this frame's crop + the previous frame's (itself on a round's first frame)
+            cur = f
+            f = np.concatenate([cur, cur if self.prev_fov is None else self.prev_fov], -1)
+            self.prev_fov = cur
         x = torch.from_numpy(p).to(self.dev)[None, None]
         fv = torch.from_numpy(f).to(self.dev)[None, None] if f is not None else None
         if self.K and self.hist is None:

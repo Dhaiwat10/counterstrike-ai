@@ -36,6 +36,7 @@ def verify_parity(ckpt_path: str, onnx_path: str, steps: int = 120, min_match: f
     rng = np.random.default_rng(12345)
     w, h = agent.res
     max_logit_diff = 0.0
+    prev_fov = None
     exact_steps = 0
     head_matches = 0
     head_total = 0
@@ -56,6 +57,10 @@ def verify_parity(ckpt_path: str, onnx_path: str, steps: int = 120, min_match: f
 
         # ONNX path (identical preprocessing)
         periph, fov = views_from_frame(frame, agent.hw, agent.fovea)
+        if fov is not None and getattr(agent, "stack", 1) > 1:  # this step's crop + the previous step's (as TorchAgent)
+            cur = fov
+            fov = np.concatenate([cur, cur if prev_fov is None else prev_fov], -1)
+            prev_fov = cur
         fov_in = fov[None] if fov is not None else np.zeros((1, 1, 1, 3), dtype=np.uint8)
         t0 = time.perf_counter()
         lg_o, h_in, c_in = sess.run(
