@@ -1,0 +1,12 @@
+name = "cs16-ai-arena"
+pages_build_output_dir = "dist"
+compatibility_date = "2026-01-01"
+
+[[r2_buckets]]
+binding = "MODELS_BUCKET"
+bucket_name = "cs16-ai-models"
+
+[[d1_databases]]
+binding = "LEADERBOARD_DB"
+database_name = "cs16-ai-leaderboard"
+database_id = "9302bd5e-4a37-4ff1-bb8f-137dd27038b6"

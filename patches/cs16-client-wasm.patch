@@ -1,0 +1,119 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index f1b7a31..330aede 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -34,7 +34,7 @@ if(VITA)
+ 	add_compile_options(-fno-use-cxa-atexit)
+ endif()
+ 
+-if(NOT WIN32 AND NOT APPLE AND NOT VITA)
++if(NOT WIN32 AND NOT APPLE AND NOT VITA AND NOT EMSCRIPTEN)
+ 	add_link_options(-Wl,--no-undefined)
+ endif()
+ 
+diff --git a/cl_dll/cdll_int.cpp b/cl_dll/cdll_int.cpp
+index 4f5a9e8..c81535d 100644
+--- a/cl_dll/cdll_int.cpp
++++ b/cl_dll/cdll_int.cpp
+@@ -79,8 +79,10 @@ static void LoadMenuInterface( void )
+ 		return;
+ 
+ 	g_pMenu = GetNativeMenuExports();
++#ifndef __EMSCRIPTEN__
+ 	if( !g_pMenu )
+ 		HUD_MessageBox( "Error: native object \"MenuFactory\" is unavailable\n" );
++#endif
+ }
+ 
+ void InitInput (void);
+@@ -427,7 +429,7 @@ int DLLEXPORT HUD_GetRenderInterface( int version, render_api_t *renderfuncs, re
+ 	// we have here a Host_Error, so check Xash for version
+ 	if( g_iXash < MIN_XASH_VERSION )
+ 	{
+-		gRenderAPI.Host_Error("Xash3D FWGS version check failed!\nPlease update your Xash3D FWGS!\n");
++		gEngfuncs.Con_Printf("Warning: Xash3D build %d < %d (continuing for WASM)\n", g_iXash, MIN_XASH_VERSION);
+ 	}
+ 
+ 	return true;
+diff --git a/cl_dll/events/event_decal_reset.cpp b/cl_dll/events/event_decal_reset.cpp
+index fe6a15e..83092cc 100644
+--- a/cl_dll/events/event_decal_reset.cpp
++++ b/cl_dll/events/event_decal_reset.cpp
+@@ -36,7 +36,9 @@ extern TEMPENTITY *g_DeadPlayerModels[64];
+ 
+ void EV_DecalReset(event_args_s *args)
+ {
++#ifndef __EMSCRIPTEN__
+ 	gRenderAPI.R_ClearAllDecals( false );
++#endif
+ 
+ 	g_flRoundTime = gEngfuncs.GetClientTime();
+ 	
+diff --git a/cl_dll/input.cpp b/cl_dll/input.cpp
+index c6579ca..7c6df25 100644
+--- a/cl_dll/input.cpp
++++ b/cl_dll/input.cpp
+@@ -678,7 +678,11 @@ void DLLEXPORT CL_CreateMove ( float frametime, struct usercmd_s *cmd, int activ
+ 
+ 		if ( !(in_klook.state & 1 ) )
+ 		{	
++#ifdef __EMSCRIPTEN__
++			if( false )
++#else
+ 			if(gHUD.m_MOTD.m_bShow)
++#endif
+ 			{
+ 				gHUD.m_MOTD.scroll -= CL_KeyState (&in_forward);
+ 				gHUD.m_MOTD.scroll += CL_KeyState (&in_back);
+diff --git a/cl_dll/input/input_xash3d.cpp b/cl_dll/input/input_xash3d.cpp
+index c86bb0a..ec9716a 100644
+--- a/cl_dll/input/input_xash3d.cpp
++++ b/cl_dll/input/input_xash3d.cpp
+@@ -132,6 +132,14 @@ void IN_ClientLookEvent( float relyaw, float relpitch )
+ 	rel_pitch += relpitch;
+ }
+ 
++static void BotLook_f( void )
++{
++	if( gEngfuncs.Cmd_Argc() >= 3 )
++	{
++		IN_ClientLookEvent( (float)atof( gEngfuncs.Cmd_Argv( 1 ) ), (float)atof( gEngfuncs.Cmd_Argv( 2 ) ) );
++	}
++}
++
+ // Rotate camera and add move values to usercmd
+ void IN_Move( float frametime, usercmd_t *cmd )
+ {
+@@ -176,7 +184,11 @@ void IN_Move( float frametime, usercmd_t *cmd )
+ 		rel_yaw *= sensitivity->value;
+ 		rel_pitch *= sensitivity->value;
+ 	}
++#ifdef __EMSCRIPTEN__
++	if( false )
++#else
+ 	if(gHUD.m_MOTD.cl_hide_motd->value == 0.0f && gHUD.m_MOTD.m_bShow)
++#endif
+ 	{
+ 		gHUD.m_MOTD.scroll += rel_pitch;
+ 	}
+@@ -273,6 +285,7 @@ void IN_Init( void )
+ 	in_joystick = gEngfuncs.pfnRegisterVariable ( "joystick", "0", FCVAR_ARCHIVE );
+ 	cl_laddermode = gEngfuncs.pfnRegisterVariable ( "cl_laddermode", "2", FCVAR_ARCHIVE );
+ 	evdev_grab = gEngfuncs.pfnGetCvarPointer("evdev_grab");
++	gEngfuncs.pfnAddCommand( "bot_look", BotLook_f );
+ 
+ 	ac_forwardmove = ac_sidemove = rel_yaw = rel_pitch = 0;
+ }
+diff --git a/common/interface.cpp b/common/interface.cpp
+index a13a9fd..cb2cf77 100644
+--- a/common/interface.cpp
++++ b/common/interface.cpp
+@@ -14,7 +14,7 @@
+ #include <unistd.h>
+ #define VRTLD_LIBDL_COMPAT
+ #include <vrtld.h>
+-#elif XASH_APPLE == 1
++#elif XASH_APPLE == 1 || defined(__EMSCRIPTEN__)
+ #include <dlfcn.h>
+ #include <unistd.h>
+ #endif

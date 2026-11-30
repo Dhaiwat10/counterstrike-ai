@@ -1,0 +1,187 @@
+diff --git a/regamedll/dlls/game.cpp b/regamedll/dlls/game.cpp
+index 7f3e810..49890f9 100644
+--- a/regamedll/dlls/game.cpp
++++ b/regamedll/dlls/game.cpp
+@@ -520,8 +520,60 @@ void EXT_FUNC GameDLLInit()
+ 	VoiceGameMgr_RegisterCVars();
+ #endif
+ 
++#ifdef __EMSCRIPTEN__
++	void Cmd_ArenaState();
++	void Cmd_ArenaPlace();
++	ADD_SERVER_COMMAND("sv_arena_state", Cmd_ArenaState);
++	ADD_SERVER_COMMAND("sv_arena_place", Cmd_ArenaPlace);
++#endif
++}
++
++#ifdef __EMSCRIPTEN__
++void Cmd_ArenaState()
++{
++	printf("[ARENA_STATE] {\"time\":%.2f,\"players\":[", gpGlobals->time);
++	bool first = true;
++	for (int i = 1; i <= gpGlobals->maxClients; i++)
++	{
++		CBasePlayer *plr = UTIL_PlayerByIndex(i);
++		if (!plr || !plr->pev || FNullEnt(plr->pev))
++			continue;
++		const char *nm = STRING(plr->pev->netname);
++		if (!nm || !nm[0])
++			continue;
++		if (!first) printf(",");
++		first = false;
++		printf("{\"idx\":%d,\"team\":%d,\"alive\":%d,\"hp\":%.0f,\"frags\":%.0f,"
++		       "\"x\":%.1f,\"y\":%.1f,\"z\":%.1f,\"pitch\":%.1f,\"yaw\":%.1f}",
++		       i, (int)plr->m_iTeam, plr->IsAlive() ? 1 : 0, plr->pev->health, plr->pev->frags,
++		       plr->pev->origin.x, plr->pev->origin.y, plr->pev->origin.z,
++		       plr->pev->v_angle.x, plr->pev->v_angle.y);
++	}
++	printf("]}\n");
++	fflush(stdout);
+ }
+ 
++void Cmd_ArenaPlace()
++{
++	if (CMD_ARGC() < 7)
++		return;
++	int idx = Q_atoi(CMD_ARGV(1));
++	CBasePlayer *plr = UTIL_PlayerByIndex(idx);
++	if (!plr || !plr->pev)
++		return;
++	Vector org(Q_atof(CMD_ARGV(2)), Q_atof(CMD_ARGV(3)), Q_atof(CMD_ARGV(4)));
++	float pitch = Q_atof(CMD_ARGV(5));
++	float yaw = Q_atof(CMD_ARGV(6));
++	UTIL_SetOrigin(plr->pev, org);
++	plr->pev->velocity = Vector(0, 0, 0);
++	plr->pev->angles = Vector(pitch, yaw, 0);
++	plr->pev->v_angle = Vector(pitch, yaw, 0);
++	plr->pev->fixangle = 1;
++	if (CMD_ARGC() >= 8)
++		plr->pev->health = Q_atof(CMD_ARGV(7));
++}
++#endif
++
+ SpewRetval_t GameDLL_SpewHandler(SpewType_t spewType, int level, const char *pMsg)
+ {
+ 	bool bSpewPrint = (CVAR_GET_FLOAT("developer") >= level);
+diff --git a/regamedll/dlls/multiplay_gamerules.cpp b/regamedll/dlls/multiplay_gamerules.cpp
+index 3c7176e..a962434 100644
+--- a/regamedll/dlls/multiplay_gamerules.cpp
++++ b/regamedll/dlls/multiplay_gamerules.cpp
+@@ -230,6 +230,10 @@ void CHalfLifeMultiplay::EndRoundMessage(const char *sentence, ScenarioEventEndR
+ 			{
+ 				TheBots->OnEvent(EVENT_TERRORISTS_WIN);
+ 			}
++#ifdef __EMSCRIPTEN__
++			printf("[ARENA_ROUND] T_WIN\n");
++			fflush(stdout);
++#endif
+ 			break;
+ 		case ROUND_VIP_ESCAPED:
+ 		case ROUND_CTS_PREVENT_ESCAPE:
+@@ -245,6 +249,10 @@ void CHalfLifeMultiplay::EndRoundMessage(const char *sentence, ScenarioEventEndR
+ 			{
+ 				TheBots->OnEvent(EVENT_CTS_WIN);
+ 			}
++#ifdef __EMSCRIPTEN__
++			printf("[ARENA_ROUND] CT_WIN\n");
++			fflush(stdout);
++#endif
+ 			break;
+ 		default:
+ 			bTeamTriggered = false;
+@@ -253,6 +261,10 @@ void CHalfLifeMultiplay::EndRoundMessage(const char *sentence, ScenarioEventEndR
+ 			{
+ 				TheBots->OnEvent(EVENT_ROUND_DRAW);
+ 			}
++#ifdef __EMSCRIPTEN__
++			printf("[ARENA_ROUND] DRAW\n");
++			fflush(stdout);
++#endif
+ 			break;
+ 		}
+ 
+@@ -512,7 +524,7 @@ CHalfLifeMultiplay::CHalfLifeMultiplay()
+ 	m_fRoundStartTime = 0;
+ 	m_fRoundStartTimeReal = 0;
+ 
+-#ifndef CSTRIKE
++#if !defined(CSTRIKE) && !defined(__EMSCRIPTEN__)
+ 	InstallBotControl();
+ #endif
+ 
+@@ -5330,7 +5342,7 @@ int CHalfLifeMultiplay::GetRarityOfKill(CBaseEntity *pKiller, CBasePlayer *pVict
+ 
+ 			// The killer player kills the victim through smoke
+ 			const Vector inEyePos = pKillerPlayer->EyePosition();
+-			if (TheCSBots()->IsLineBlockedBySmoke(&inEyePos, &pVictim->pev->origin))
++			if (TheCSBots() && TheCSBots()->IsLineBlockedBySmoke(&inEyePos, &pVictim->pev->origin))
+ 				iRarity |= KILLRARITY_THRUSMOKE;
+ 
+ 			// The killer player kills the victim while in air
+diff --git a/regamedll/dlls/player.cpp b/regamedll/dlls/player.cpp
+index 8a219ea..335454f 100644
+--- a/regamedll/dlls/player.cpp
++++ b/regamedll/dlls/player.cpp
+@@ -5983,6 +5983,23 @@ void EXT_FUNC CBasePlayer::__API_HOOK(Spawn)()
+ 	if (!g_skipCareerInitialSpawn)
+ 	{
+ 		g_pGameRules->GetPlayerSpawnSpot(this);
++#ifdef __EMSCRIPTEN__
++		// On aim_map, map spawn entities face 180 deg away from the enemy side (into the back wall).
++		// Rotate both players 180 deg so every round starts facing toward the opponent (matching duel_start_facing="toward").
++		if (!Q_stricmp(STRING(gpGlobals->mapname), "aim_map"))
++		{
++			pev->angles.y = UTIL_AngleMod(pev->angles.y + 180.0f);
++			pev->v_angle = pev->angles;
++			pev->fixangle = 1;
++		}
++		// Keep HUD money pinned at $800 every round (matching training sv_restart rounds)
++		if (m_iAccount != 800)
++		{
++			AddAccount(800 - m_iAccount, RT_NONE, false);
++		}
++		printf("[ARENA_SPAWN] %d %d\n", entindex(), (int)m_iTeam);
++		fflush(stdout);
++#endif
+ 	}
+ 
+ 	if (!pev->modelindex)
+diff --git a/regamedll/game_shared/bot/bot_manager.cpp b/regamedll/game_shared/bot/bot_manager.cpp
+index 3fa121b..69a81f0 100644
+--- a/regamedll/game_shared/bot/bot_manager.cpp
++++ b/regamedll/game_shared/bot/bot_manager.cpp
+@@ -349,6 +349,8 @@ bool CBotManager::IsInsideSmokeCloud(const Vector *pos)
+ // If the overlap exceeds the threshold, the bot can't see through.
+ bool CBotManager::IsLineBlockedBySmoke(const Vector *from, const Vector *to)
+ {
++	if (!this)
++		return false;
+ 	const float smokeRadiusSq = smokeRadius * smokeRadius;
+ 
+ 	// distance along line of sight covered by smoke
+diff --git a/regamedll/game_shared/counter.h b/regamedll/game_shared/counter.h
+index 84f03ce..6073909 100644
+--- a/regamedll/game_shared/counter.h
++++ b/regamedll/game_shared/counter.h
+@@ -38,7 +38,7 @@
+ 	#include <sys/types.h>
+ 	#include <fcntl.h>
+ 	#include <unistd.h>
+-	#ifdef __APPLE__
++	#if defined(__APPLE__) || defined(__EMSCRIPTEN__)
+ 		#include <limits.h>
+ 	#else
+ 		#include <linux/limits.h>
+diff --git a/regamedll/public/tier0/platform.h b/regamedll/public/tier0/platform.h
+index eaf294f..1cf84ab 100644
+--- a/regamedll/public/tier0/platform.h
++++ b/regamedll/public/tier0/platform.h
+@@ -75,7 +75,7 @@
+ // Can't use extern "C" when DLL exporting a global
+ #define DLL_GLOBAL_EXPORT extern __declspec(dllexport)
+ #define DLL_GLOBAL_IMPORT extern __declspec(dllimport)
+-#elif defined __linux__ || defined __APPLE__
++#elif defined __linux__ || defined __APPLE__ || defined __EMSCRIPTEN__
+ 
+ // Used for dll exporting and importing
+ #define DLL_EXPORT extern "C"
