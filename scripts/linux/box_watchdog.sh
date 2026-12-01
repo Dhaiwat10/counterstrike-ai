@@ -63,10 +63,10 @@ while true; do
     backup; backup
     # verify: a checksum dry run must list no file that still differs
     DIFF=$( { rsync -anc --timeout=300 --out-format='%n' "$HOST:cs2-ai/checkpoints/${RUN}_exam/" "checkpoints/${RUN}_exam/"; \
-              rsync -anc --timeout=300 --out-format='%n' "$HOST:cs2-ai/checkpoints/$RUN/last.pt" "checkpoints/$RUN/last.pt"; } 2>&1 | grep -v '/$' | grep -c . )
+              rsync -anc --timeout=300 --out-format='%n' "$HOST:cs2-ai/checkpoints/$RUN/last.pt" "checkpoints/$RUN/last.pt"; } 2>&1 | grep -v '/$' | grep -v -e '^Welcome to vast.ai' -e '^Have fun' | grep -c . )  # the host's login banner is not a file
     if [ "$DIFF" = "0" ] && [ -s "checkpoints/$RUN/last.pt" ]; then
       say "final copy verified (checksums match); destroying instance $INST"
-      vastai destroy instance "$INST" 2>&1 | tee -a "$LOG"
+      vastai destroy instance "$INST" -y 2>&1 | tee -a "$LOG"  # -y: without it the CLI waits for a typed confirmation
       say "done. credit left: \$$(credit)"
     else
       say "final copy NOT verified ($DIFF files differ or last.pt missing): instance left running; it stops when the credit is gone"

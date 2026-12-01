@@ -45,6 +45,32 @@ It fires about 0.5-0.9 s after first sight, against about 0.16 s for the no-dela
 the ladder is in `scripts/delay_ladder/` for reference (it also calls exam scripts that are not in this repository);
 `dashboard/delay_server.py` shows a run live.
 
+### 160 ms, against targets that keep moving
+
+The 160 ms model aimed at where a moving enemy had been 160 ms earlier, so anyone who kept strafing was hard for it to
+hit. The current model (update 35450, release `aim_map-delay160-lethal-update35450`, the one in the browser arena)
+sees two consecutive close-up frames instead of one, which lets it read a target's speed, and was trained to aim ahead
+of moving targets against a scripted opponent that strafes and shoots back. Most of this training ran on a rented
+Linux GPU machine ([docs/LINUX_CLOUD.md](docs/LINUX_CLOUD.md)). Final exam, about 2,000 rounds per model, both spawn
+ends pooled, greedy play, against the model it was trained from (update 31800):
+
+| Opponent | Update 31800 | Update 35450 |
+|---|---|---|
+| Scripted opponent that strafes and shoots back | 39.6% | 69.2% |
+| Strafing target that does not shoot (median time to kill) | 89.2% (2.97 s) | 99.2% (0.91 s) |
+| Scripted peeker that jiggles in and out of cover | 65.0% | 77.5% |
+| Scripted peeker, medium | 76.7% | 85.8% |
+| Roaming YaPB bot, expert | 65.7% | 73.4% |
+| Roaming YaPB bot, medium | 76.2% | 84.4% |
+| Roaming YaPB bot, easiest | 95.6% | 95.6% |
+| Easiest scripted peeker | 97.5% | 99.4% |
+| Holder at spots taken from the owner's play | 79.5% | 85.0% |
+| Holder on the raised stone steps | 78.5% | 91.0% |
+| Aim arena (enemy placed in view), kills | 95.3% | 93.0% |
+
+Rows have 120 to 300 rounds each, so differences of a few points are noise. The exam and the tools that ran the
+training are in `scripts/lethal/`.
+
 ## How it works
 
 - **Observation and action.** The model sees only the rendered screen (world and HUD) and outputs what a mouse and

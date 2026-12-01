@@ -82,8 +82,12 @@ export class PolicyRunner {
 
   async load(onStatus?: (msg: string) => void): Promise<ModelMeta> {
     onStatus?.("Checking latest model version...");
-    const metaResp = await fetch("/api/r2/models/latest.json", { cache: "no-store" });
-    if (!metaResp.ok) throw new Error(`Failed to fetch latest.json (${metaResp.status})`);
+    // `?model=NAME` loads models/NAME.meta.json instead of latest.json: a way to try an uploaded model on a preview
+    // deployment before latest.json (shared with production) points at it.
+    const pick = new URLSearchParams(location.search).get("model");
+    const metaKey = pick && /^[\w.-]+$/.test(pick) ? `${pick}.meta.json` : "latest.json";
+    const metaResp = await fetch(`/api/r2/models/${metaKey}`, { cache: "no-store" });
+    if (!metaResp.ok) throw new Error(`Failed to fetch ${metaKey} (${metaResp.status})`);
     this.meta = (await metaResp.json()) as ModelMeta;
 
     const modelUrl = `/api/r2/models/${this.meta.file}`;

@@ -29,6 +29,9 @@ ROWS = [
     ("hold0_T", "hold0", "T", 0, 200, 7121), ("hold0_CT", "hold0", "CT", 40, 200, 7111),
     ("steps_T", "steps", "T", 40, 200, 7112), ("steps_CT", "steps", "CT", 0, 200, 7122),
 ]
+# size "final": every row from both ends, rounds by opponent kind (about half of "full": fits the end of a rental)
+FINAL = {"shooter": 120, "strafe": 60, "arena": 150, "bot4": 150, "bot2": 80, "bot0": 80, "peek0": 80, "peek2": 60,
+         "jig2": 60, "hold0": 100, "steps": 100}
 COLS = ("win_rate", "loss_rate", "t_first_shot_s", "t_first_hit_s", "t_kill_s", "t_kill_mean_s", "track_lag_deg",
         "fire_err_med_deg", "dmg_per_fire_step", "opening_past", "no_contact")
 
@@ -41,12 +44,14 @@ def eval_device():
     return os.environ.get("CS16_EVAL_DEVICE") or ("cpu" if platform.system() == "Linux" else "mps")
 
 
-def run_exam(ckpt, tag, size="quick", par=10, delay=0.16):
+def run_exam(ckpt, tag, size="quick", par=10, delay=0.16, fire_p=None):
     d = OUT / "exams" / tag
     d.mkdir(parents=True, exist_ok=True)
     dev = eval_device()
     env = dict(os.environ, PYTHONPATH=str(ROOT), **({"OMP_NUM_THREADS": "2", "MKL_NUM_THREADS": "2"} if dev == "cpu" else {}))
-    todo = [(n, m, sd, (rq if size == "quick" else rf), seed) for n, m, sd, rq, rf, seed in ROWS if (rq if size == "quick" else rf) > 0]
+    def rounds_of(m, rq, rf):
+        return rq if size == "quick" else FINAL[m] if size == "final" else rf
+    todo = [(n, m, sd, rounds_of(m, rq, rf), seed) for n, m, sd, rq, rf, seed in ROWS if rounds_of(m, rq, rf) > 0]
     todo.sort(key=lambda r: -r[3] * (3 if r[1][:3] in ("bot", "pee", "hol", "ste", "jig") else 1))  # longest first
     running, t0 = [], time.time()
     queue = list(todo)
@@ -58,6 +63,7 @@ def run_exam(ckpt, tag, size="quick", par=10, delay=0.16):
             lg = open(d / f"{n}.log", "w")
             p = subprocess.Popen([str(ROOT / ".venv/bin/python"), str(ROOT / "scripts/lethal/diag_engage.py"), "--agent", ckpt,
                                   "--mode", m, "--side", sd, "--rounds", str(rounds), "--seed", str(seed), "--delay", str(delay), "--device", dev,
+                                  *(["--fire-p", str(fire_p)] if fire_p is not None else []),
                                   "--out", str(d / f"{n}.json")], stdout=lg, stderr=subprocess.STDOUT, env=env, cwd=ROOT)
             running.append((n, p, lg, 1))
             time.sleep(2.0)
@@ -71,10 +77,10 @@ def run_exam(ckpt, tag, size="quick", par=10, delay=0.16):
         p = d / f"{n}.json"
         if p.exists():
             rows[n] = json.loads(p.read_text())
-    rec = dict(t=time.strftime("%Y-%m-%dT%H:%M:%S"), tag=tag, ckpt=ckpt, size=size, delay_ms=int(delay * 1000),
+    rec = dict(t=time.strftime("%Y-%m-%dT%H:%M:%S"), tag=tag, ckpt=ckpt, size=size, delay_ms=int(delay * 1000), fire_p=fire_p,
                wall_s=round(time.time() - t0), rows={n: {k: v for k, v in r.items() if k not in ("agent",)} for n, r in rows.items()})
     rec["summary"] = summary(rows)
-    with open(OUT / "results.jsonl", "a") as f:
+    with open(OUT / ("results.jsonl" if size == "quick" else f"results_{size}.jsonl"), "a") as f:
         f.write(json.dumps(rec) + "\n")
     return rec
 
@@ -111,7 +117,8 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("ckpt")
     ap.add_argument("tag")
-    ap.add_argument("--size", default="quick", choices=("quick", "full"))
+    ap.add_argument("--size", default="quick", choices=("quick", "full", "final"))
     ap.add_argument("--par", type=int, default=10)
+    ap.add_argument("--fire-p", default=None, help="greedy fire rule passed to the agents (threshold on P(fire); default argmax)")
     a = ap.parse_args()
-    print(table(run_exam(a.ckpt, a.tag, a.size, a.par)), flush=True)
+    print(table(run_exam(a.ckpt, a.tag, a.size, a.par, fire_p=a.fire_p)), flush=True)
