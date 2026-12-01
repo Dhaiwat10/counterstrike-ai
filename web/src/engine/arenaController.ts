@@ -12,12 +12,19 @@ import { type BotAction, type ModelMeta, PolicyRunner } from "../bot/policyRunne
 
 export type Side = "T" | "CT";
 
+/** Who took a round: the human ("H") or the AI ("A"). */
+export type RoundWinner = "H" | "A";
+
 export interface MatchState {
   phase: "idle" | "loading" | "playing" | "finished";
   humanSide: Side;
   humanWins: number;
   aiWins: number;
-  targetWins: number;
+  /** A match is this many decided rounds; drawn rounds (time ran out) are replayed. */
+  totalRounds: number;
+  /** Winner of each decided round so far, in order. */
+  rounds: RoundWinner[];
+  playerName: string;
   statusText: string;
   botInferMs: number;
   botBackend: "webgpu" | "wasm";
@@ -31,7 +38,17 @@ export class ArenaController {
   private botTimer: number | null = null;
   private stepping = false;
   private botRoundActive = false;
-  private pendingSeriesReset = false;
+  private finishTimer: number | null = null;
+  /** Round 1 starts only when the player has clicked into the game (begin()). */
+  private begun = false;
+  /** How many times the AI has spawned since it connected (counted even before the match has begun). */
+  private botSpawns = 0;
+  /** The engines were left mid-game by an earlier match: begin() has to restart the round first. */
+  private needsRestart = false;
+  /** Changes whenever play is halted or started, so a start that was left half-way stops acting on the engines. */
+  private startToken = 0;
+  private beginTimer: number | null = null;
+  private pauseTimer: number | null = null;
   private spawnActivateTimer: number | null = null;
   private lastCmdState = {
     fwd: 0,
@@ -54,7 +71,9 @@ export class ArenaController {
     humanSide: "CT",
     humanWins: 0,
     aiWins: 0,
-    targetWins: 5,
+    totalRounds: 15,
+    rounds: [],
+    playerName: "Player",
     statusText: "Ready",
     botInferMs: 0,
     botBackend: "wasm",
@@ -143,8 +162,54 @@ export class ArenaController {
     }
   }
 
-  async startMatch(files: UnzippedFiles, targetWins = 5): Promise<void> {
+  /**
+   * Freeze or unfreeze both engines by pausing their main loops. The engines are never shut down: the library's
+   * quit frees memory it then uses again ("Mem_FreeBlock: not allocated or double freed"), so a finished match is
+   * paused and the next one reuses the same two engines.
+   */
+  private setEnginesPaused(paused: boolean) {
+    for (const x of [this.hostXash, this.botXash]) {
+      const mod = (x as any)?.em?.Module;
+      try {
+        if (paused) mod?.pauseMainLoop?.();
+        else mod?.resumeMainLoop?.();
+        // a frozen engine keeps repeating whatever is left in its sound buffer: stop the audio output with it
+        const audio: AudioContext | undefined = mod?.SDL2?.audioContext;
+        if (audio) (paused ? audio.suspend() : audio.resume()).catch(() => {});
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  async startMatch(files: UnzippedFiles, totalRounds = 15, playerName = "Player"): Promise<void> {
     this.stop();
+    if (this.pauseTimer !== null) {
+      clearTimeout(this.pauseTimer);
+      this.pauseTimer = null;
+    }
+    if (this.hostXash && this.botXash) {
+      // both engines are up from an earlier match: wake them and start over
+      this.setEnginesPaused(false);
+      this.policy.reset();
+      this.emit({
+        phase: "playing",
+        humanWins: 0,
+        aiWins: 0,
+        totalRounds,
+        rounds: [],
+        statusText: "Round 1",
+      });
+      this.startBotLoop();
+      this.needsRestart = true; // the last match left both players wherever they were
+      this.begin();
+      return;
+    }
+    if (this.hostXash || this.botXash) throw new Error("the game did not start cleanly; reload the page");
+    const token = this.startToken; // stop() above moved it on; from here a change means the player left
+    const left = () => token !== this.startToken;
+    // the name goes into a console command: keep it to characters that cannot break out of the quotes
+    const safeName = playerName.replace(/[^A-Za-z0-9 _.\-]/g, "").trim().slice(0, 16) || "Player";
     const humanSide: Side = "CT";
     const meta: ModelMeta = this.policy.meta;
     this.emit({
@@ -152,7 +217,9 @@ export class ArenaController {
       humanSide,
       humanWins: 0,
       aiWins: 0,
-      targetWins,
+      totalRounds,
+      rounds: [],
+      playerName: safeName,
       botBackend: this.policy.backend,
       modelVersion: meta.version,
       delayMs: meta.delay_ms,
@@ -179,15 +246,13 @@ export class ArenaController {
         }
         return;
       }
-      if (this.state.phase !== "playing") return;
       const spIdx = line.indexOf("[ARENA_SPAWN] ");
+      const botSpawned = spIdx !== -1 && Number(line.slice(spIdx + 14).trim().split(/\s+/)[1]) === 1; // team 1 = T, the AI
+      if (botSpawned) this.botSpawns++;
+      if (this.state.phase !== "playing" || !this.begun) return;
       if (spIdx !== -1) {
-        const parts = line.slice(spIdx + 14).trim().split(/\s+/);
-        const team = Number(parts[1]);
-        // Team 1 = T (AI bot): start a clean episode right after the first fresh spawn frame renders
-        if (team === 1) {
-          this.onBotSpawn();
-        }
+        // start a clean episode right after the first fresh spawn frame renders
+        if (botSpawned) this.onBotSpawn();
         return;
       }
       if (line.includes("[ARENA_ROUND] T_WIN")) {
@@ -226,12 +291,16 @@ export class ArenaController {
     this.execCmds(this.hostXash, [
       "developer 0",
       "con_notifytime 0",
+      "gl_check_errors 0", // otherwise a WebGL warning is printed on screen every frame
       "_vgui_menus 0",
       "cl_hide_motd 1",
+      `name "${safeName}"`,
       "m_rawinput 1",
       "in_mouse 1",
       "+mlook",
       "sensitivity 2.5",
+      "volume 0.7", // the packed config.cfg comes from the training setup, where sound is off
+      "MP3Volume 0",
       "bind MOUSE1 +attack",
       "bind MOUSE2 +attack2",
       "bind w +forward",
@@ -244,6 +313,8 @@ export class ArenaController {
       "bind SHIFT +speed",
       "unbind m",
       "sv_lan 1",
+      "sv_timeout 100000", // the engines are paused between matches: nobody may time out meanwhile
+      "cl_timeout 100000",
       "maxplayers 4",
       "mp_auto_join_team 1",
       "humans_join_team CT",
@@ -283,6 +354,7 @@ export class ArenaController {
       console.log(`[BOT] ${txt}`);
     });
     await new Promise((r) => setTimeout(r, 200));
+    if (left()) return;
 
     this.execCmds(this.botXash, [
       "developer 0",
@@ -297,6 +369,7 @@ export class ArenaController {
       "crosshair 1",
       "cl_updaterate 100",
       "cl_cmdrate 100",
+      "cl_timeout 100000",
       `ex_interp ${interp}`,
       "connect 127.0.0.1:27015",
     ]);
@@ -307,19 +380,64 @@ export class ArenaController {
       this.botXash?.Cmd_ExecuteString(`bot_look ${dyaw.toFixed(3)} ${dpitch.toFixed(3)}`);
     };
 
-    // Once AI finishes connecting and auto-spawning on T, reset round 1 cleanly (removes ground rifles too)
-    setTimeout(() => {
-      this.botRoundActive = false;
-      this.releaseBotKeys();
-      this.policy.reset();
-      this.execCmds(this.hostXash, ["sv_restart 1"]);
-    }, 2200);
-
-    this.policy.reset();
+    // Everything that makes the first seconds rough happens here, behind the loading screen, not after the player is
+    // let in: the AI's engine loads the map and joins; the game then wants its own "Game Commencing" restart, so one
+    // restart is done now (it also clears dropped rifles); the model runs a few steps so its first real ones are not
+    // slow. Then both engines are frozen on the fresh spawn until the player clicks in (begin()).
+    this.begun = false;
+    this.needsRestart = false;
     this.botRoundActive = false;
-    this.pendingSeriesReset = false;
-    this.emit({ phase: "playing", statusText: `Click game to aim & shoot · ESC to release mouse` });
+    this.botSpawns = 0;
+    const until = async (cond: () => boolean, ms: number, what: string) => {
+      const t0 = performance.now();
+      while (!cond() && !left()) {
+        if (performance.now() - t0 > ms) throw new Error(what);
+        await new Promise((r) => setTimeout(r, 50));
+      }
+    };
+    await until(() => this.botSpawns >= 1, 30000, "the AI could not join the game");
+    if (left()) return;
+    const joined = this.botSpawns;
+    this.execCmds(this.hostXash, ["sv_restart 1"]);
+    await until(() => this.botSpawns > joined, 10000, "the first round did not start");
+    await new Promise((r) => setTimeout(r, 250)); // let both engines draw the fresh spawn
+    if (left()) return;
+    this.emit({ statusText: "Warming up the AI..." });
+    try {
+      for (let i = 0; i < 8 && !left(); i++) await this.policy.step(this.botCanvas!);
+    } catch {
+      // a slow first real step is the only cost
+    }
+    if (left()) return;
+    this.policy.reset();
+    this.releaseBotKeys();
+    // silence first: a frozen engine keeps repeating whatever is left in its sound buffer
+    this.hostXash?.Cmd_ExecuteString("stopsound");
+    await new Promise((r) => setTimeout(r, 150));
+    if (left()) return;
+    this.setEnginesPaused(true);
+    this.emit({ phase: "playing", statusText: "Round 1" });
     this.startBotLoop();
+  }
+
+  /**
+   * Start round 1. Called when the player first clicks into the game, so nobody is shot while still reading the
+   * screen. After a fresh start both players already stand on their spawns in frozen engines, so play simply
+   * resumes. After an earlier match the round is restarted first.
+   */
+  begin() {
+    if (this.begun || this.state.phase !== "playing") return;
+    this.begun = true;
+    this.setEnginesPaused(false);
+    this.releaseBotKeys();
+    this.policy.reset();
+    if (this.needsRestart) {
+      this.needsRestart = false;
+      this.botRoundActive = false; // the AI wakes on the spawn that follows the restart
+      this.execCmds(this.hostXash, ["sv_restart 1"]);
+    } else {
+      this.botRoundActive = true;
+    }
   }
 
   private releaseBotKeys() {
@@ -364,14 +482,7 @@ export class ArenaController {
       if (this.state.phase !== "playing") return;
       this.releaseBotKeys();
       this.policy.reset();
-      if (this.pendingSeriesReset) {
-        this.pendingSeriesReset = false;
-        this.emit({
-          humanWins: 0,
-          aiWins: 0,
-          statusText: "New series live — First to 5",
-        });
-      }
+      this.emit({ statusText: `Round ${Math.min(this.state.rounds.length + 1, this.state.totalRounds)}` });
       this.botRoundActive = true;
     }, 120);
   }
@@ -387,21 +498,32 @@ export class ArenaController {
     const humanWon = winnerSide === this.state.humanSide;
     const humanWins = this.state.humanWins + (humanWon ? 1 : 0);
     const aiWins = this.state.aiWins + (humanWon ? 0 : 1);
-    const seriesFinished = humanWins >= this.state.targetWins || aiWins >= this.state.targetWins;
+    const rounds: RoundWinner[] = [...this.state.rounds, humanWon ? "H" : "A"];
+    const finished = rounds.length >= this.state.totalRounds;
     this.emit({
       humanWins,
       aiWins,
-      phase: "playing",
-      statusText: seriesFinished
-        ? humanWins > aiWins
-          ? `Series win ${humanWins}–${aiWins}! Next series starting…`
-          : `AI wins series ${aiWins}–${humanWins} — next series starting…`
-        : `Round to ${humanWon ? "YOU" : "AI"} (${humanWins}–${aiWins})`,
+      rounds,
+      statusText: humanWon ? "Round to you" : "Round to the AI",
     });
-    if (seriesFinished) {
-      this.pendingSeriesReset = true;
-      this.onMatchEnd({ ...this.state });
-    }
+    if (finished) this.finishMatch();
+  }
+
+  /**
+   * The last round is decided: the AI stops acting at once, the final kill stays on screen for a moment, then both
+   * engines are frozen (nothing keeps playing behind the result) and the match is reported.
+   */
+  private finishMatch() {
+    this.stopBotLoop();
+    this.releaseBotKeys();
+    const final = { ...this.state, phase: "finished" as const };
+    this.finishTimer = window.setTimeout(() => {
+      this.finishTimer = null;
+      this.stop();
+      this.state = { ...final, statusText: final.humanWins > final.aiWins ? "You won the match" : "The AI won the match" };
+      this.onState(this.state);
+      this.onMatchEnd(this.state);
+    }, 1600);
   }
 
   private async waitForBotFrameAPI(): Promise<any> {
@@ -543,42 +665,30 @@ export class ArenaController {
     }
   }
 
+  /** Halt play: the AI stops, sound is cut and both engines are frozen where they are. They stay loaded. */
   stop() {
-    const wasRunning = !!this.botXash || !!this.hostXash;
+    this.startToken++;
     this.stopBotLoop();
     this.botRoundActive = false;
-    this.pendingSeriesReset = false;
-    if (this.spawnActivateTimer !== null) {
-      clearTimeout(this.spawnActivateTimer);
-      this.spawnActivateTimer = null;
+    this.begun = false;
+    for (const t of ["beginTimer", "finishTimer", "spawnActivateTimer"] as const) {
+      if (this[t] !== null) {
+        clearTimeout(this[t]!);
+        this[t] = null;
+      }
     }
+    if (!this.hostXash && !this.botXash) return;
     try {
-      this.botXash?.quit();
+      if (this.botXash) this.releaseBotKeys();
+      this.hostXash?.Cmd_ExecuteString("stopsound");
     } catch {
       // ignore
     }
-    try {
-      this.hostXash?.quit();
-    } catch {
-      // ignore
-    }
-    this.botXash = null;
-    this.hostXash = null;
-    this.botCanvas = null;
-    this.botLookFn = null;
-    if (wasRunning && this.botFrame?.contentWindow) {
-      this.botFrame.contentWindow.location.reload();
-    }
-    this.lastCmdState = {
-      fwd: 0,
-      side: 0,
-      attack: false,
-      jump: false,
-      duck: false,
-      walk: false,
-      reload: false,
-      yawDir: 0,
-      pitchDir: 0,
-    };
+    // let the engines run a couple more frames so the released keys and the silence take effect, then freeze them
+    if (this.pauseTimer !== null) clearTimeout(this.pauseTimer);
+    this.pauseTimer = window.setTimeout(() => {
+      this.pauseTimer = null;
+      this.setEnginesPaused(true);
+    }, 150);
   }
 }

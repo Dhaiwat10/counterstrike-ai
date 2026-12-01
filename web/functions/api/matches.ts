@@ -12,7 +12,13 @@ export const onRequestPost: PagesFunction<Env> = async (context) => {
 
   const model_version = String(body.model_version || "unknown").slice(0, 64);
   const delay_ms = Math.max(0, Math.min(1000, Number(body.delay_ms ?? 160) | 0));
-  const player_name = String(body.player_name || "Anonymous").trim().slice(0, 32) || "Anonymous";
+  // the name is shown to every visitor: letters, digits, space and _ . - only, 16 at most
+  const player_name =
+    String(body.player_name || "")
+      .replace(/[^A-Za-z0-9 _.\-]/g, "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 16) || "Anonymous";
   const human_side = body.human_side === "CT" ? "CT" : "T";
   const human_wins = Math.max(0, Math.min(50, Number(body.human_wins ?? 0) | 0));
   const ai_wins = Math.max(0, Math.min(50, Number(body.ai_wins ?? 0) | 0));

@@ -13,6 +13,12 @@ export interface BotFrameAPI {
 
 const canvas = document.getElementById("canvas") as HTMLCanvasElement;
 
+// The AI's engine is driven by console commands, never by the mouse. Left alone, it asks the browser for the mouse
+// lock like any game window, and then the player's clicks on the page go to this hidden frame and do nothing.
+Element.prototype.requestPointerLock = function () {
+  return Promise.resolve();
+} as typeof Element.prototype.requestPointerLock;
+
 async function bootBot(
   files: UnzippedFiles,
   net: any,

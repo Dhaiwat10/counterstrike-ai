@@ -1,247 +1,227 @@
+import "@fontsource/rajdhani/latin-400.css";
+import "@fontsource/rajdhani/latin-500.css";
+import "@fontsource/rajdhani/latin-600.css";
 import "./style.css";
 import { loadGameAssets } from "./assets/assetLoader";
 import { PolicyRunner } from "./bot/policyRunner";
 import { ArenaController, type MatchState } from "./engine/arenaController";
 
-interface LeaderboardResp {
-  by_model: Array<{
-    model_version: string;
-    delay_ms: number;
-    matches: number;
-    total_human_wins: number;
-    total_ai_wins: number;
-    avg_ai_shot_ms: number | null;
-  }>;
-  recent: Array<{
-    player_name: string;
-    model_version: string;
-    human_side: string;
-    human_wins: number;
-    ai_wins: number;
-    created_at: string;
-  }>;
-}
+const TOTAL_ROUNDS = 15;
 
-const app = document.getElementById("app")!;
-app.innerHTML = `
-  <div class="app-wrap">
-    <div class="topbar">
-      <div class="brand">
-        <h1>CS 1.6 AI Arena</h1>
-        <div class="badge" id="model-badge"><span class="dot"></span>Loading model…</div>
-      </div>
+const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 
-      <span class="score-pill" id="score-pill">YOU 0 – 0 AI</span>
+const lobby = $("lobby");
+const game = $("game");
+const sharePreview = $<HTMLImageElement>("share-preview");
+const playBtn = $<HTMLButtonElement>("play-btn");
+const lobbyStatus = $("lobby-status");
 
-      <div class="actions">
-        <button id="play-btn" disabled>Loading…</button>
-        <button id="stop-btn" class="secondary" style="display:none">Quit</button>
-        <button id="pov-btn" class="secondary">AI POV</button>
-        <button id="scores-btn" class="secondary">Scores</button>
-      </div>
-    </div>
-
-    <div class="stage-wrap">
-      <div class="stage">
-        <canvas id="canvas" width="800" height="600" tabindex="0"></canvas>
-        <iframe id="bot-frame" src="/bot.html" width="640" height="480" class="hidden-pov" tabindex="-1"></iframe>
-        <div id="progress-wrap" class="overlay-progress" style="display:none">
-          <div id="progress-text" style="font-size:0.86rem;color:#cbd5e1"></div>
-          <div class="progress-bar"><div class="progress-fill" id="progress-fill" style="width:0%"></div></div>
-        </div>
-      </div>
-    </div>
-
-    <div class="footerbar">
-      <span id="status-line">Click Play to spawn on aim_map (1v1, First to 5)</span>
-      <span id="perf-line">AI: —</span>
-    </div>
-  </div>
-
-  <div id="scores-modal" class="modal-backdrop" style="display:none">
-    <div class="modal-card">
-      <div class="modal-head">
-        <h2>Humans vs. AI Scoreboard</h2>
-        <button id="close-scores" class="secondary">Close</button>
-      </div>
-      <div id="model-stats" style="margin-bottom:16px;color:#94a3b8;font-size:0.84rem">Loading…</div>
-      <h2 style="font-size:0.92rem;margin:0 0 8px">Recent Matches</h2>
-      <div id="recent-list" style="color:#94a3b8;font-size:0.82rem">No matches recorded yet.</div>
-    </div>
-  </div>
-`;
-
-const modelBadge = document.getElementById("model-badge")!;
-const playBtn = document.getElementById("play-btn") as HTMLButtonElement;
-const stopBtn = document.getElementById("stop-btn") as HTMLButtonElement;
-const povBtn = document.getElementById("pov-btn") as HTMLButtonElement;
-const scoresBtn = document.getElementById("scores-btn") as HTMLButtonElement;
-const scoresModal = document.getElementById("scores-modal")!;
-const closeScoresBtn = document.getElementById("close-scores") as HTMLButtonElement;
-const hostCanvas = document.getElementById("canvas") as HTMLCanvasElement;
-const botFrame = document.getElementById("bot-frame") as HTMLIFrameElement;
-const progressWrap = document.getElementById("progress-wrap")!;
-const progressText = document.getElementById("progress-text")!;
-const progressFill = document.getElementById("progress-fill")!;
-const scorePill = document.getElementById("score-pill")!;
-const statusLine = document.getElementById("status-line")!;
-const perfLine = document.getElementById("perf-line")!;
-const modelStatsEl = document.getElementById("model-stats")!;
-const recentListEl = document.getElementById("recent-list")!;
+const hudHumanScore = $("hud-human-score");
+const hudAiScore = $("hud-ai-score");
+const pips = $("pips");
+const leaveBtn = $<HTMLButtonElement>("leave-btn");
+const hostCanvas = $<HTMLCanvasElement>("canvas");
+const botFrame = $<HTMLIFrameElement>("bot-frame");
+const loadingOverlay = $("loading-overlay");
+const loadingText = $("loading-text");
+const progressFill = $("progress-fill");
+const clickOverlay = $<HTMLButtonElement>("click-overlay");
+const resultOverlay = $("result-overlay");
+const resultTitle = $("result-title");
+const resultScore = $("result-score");
+const resultPips = $("result-pips");
+const againBtn = $<HTMLButtonElement>("again-btn");
+const lobbyBtn = $<HTMLButtonElement>("lobby-btn");
+const shareBtn = $<HTMLButtonElement>("share-btn");
+const errorOverlay = $("error-overlay");
+const errorText = $("error-text");
+const errorBtn = $<HTMLButtonElement>("error-btn");
 
 const policy = new PolicyRunner();
+let modelReady = false;
+let lastResult: MatchState | null = null; // the finished match, until a new one starts
 
 window.addEventListener("error", (ev) => {
   console.error("[UNCAUGHT_ERR]", ev.message, ev.error?.stack ?? "");
 });
 
-async function refreshLeaderboard() {
-  try {
-    const resp = await fetch("/api/leaderboard");
-    if (!resp.ok) return;
-    const data = (await resp.json()) as LeaderboardResp;
-    if (data.by_model.length === 0) {
-      modelStatsEl.textContent = "No completed matches yet — be the first challenger!";
-    } else {
-      modelStatsEl.innerHTML = `
-        <table>
-          <thead><tr><th>Model</th><th>Delay</th><th>Matches</th><th>Humans</th><th>AI</th></tr></thead>
-          <tbody>
-            ${data.by_model
-              .map(
-                (m) => `<tr>
-                  <td><code>${m.model_version}</code></td>
-                  <td>${m.delay_ms} ms</td>
-                  <td>${m.matches}</td>
-                  <td class="win">${m.total_human_wins}</td>
-                  <td class="loss">${m.total_ai_wins}</td>
-                </tr>`
-              )
-              .join("")}
-          </tbody>
-        </table>`;
-    }
-    if (data.recent.length > 0) {
-      recentListEl.innerHTML = `
-        <table>
-          <thead><tr><th>Player</th><th>Score</th><th>Model</th></tr></thead>
-          <tbody>
-            ${data.recent
-              .slice(0, 10)
-              .map(
-                (r) => `<tr>
-                  <td>${r.player_name}</td>
-                  <td class="${r.human_wins >= r.ai_wins ? "win" : "loss"}">${r.human_wins}–${r.ai_wins}</td>
-                  <td><code>${r.model_version}</code></td>
-                </tr>`
-              )
-              .join("")}
-          </tbody>
-        </table>`;
-    }
-  } catch {
-    // ignore offline dev
+// ---------- lobby ----------
+
+function showLobby() {
+  game.hidden = true;
+  lobby.hidden = false;
+  document.title = "Can you beat an AI model 1v1 at Counter Strike?";
+}
+
+function updatePlayButton() {
+  playBtn.disabled = !modelReady;
+  playBtn.textContent = modelReady ? "Play" : "Loading";
+}
+
+// ---------- match ----------
+
+function renderPips(el: HTMLElement, s: MatchState) {
+  el.replaceChildren();
+  for (let i = 0; i < s.totalRounds; i++) {
+    const p = document.createElement("span");
+    const w = s.rounds[i];
+    p.className = `pip${w === "H" ? " h" : w === "A" ? " a" : ""}`;
+    el.append(p);
   }
 }
 
-const arena = new ArenaController(
-  policy,
-  hostCanvas,
-  botFrame,
-  (s: MatchState) => {
-    scorePill.textContent = `YOU ${s.humanWins} – ${s.aiWins} AI`;
-    statusLine.textContent = s.statusText;
-    perfLine.textContent = `AI: ${s.botBackend.toUpperCase()} ${s.botInferMs ? `${s.botInferMs} ms` : ""}`;
-    stopBtn.style.display = s.phase === "playing" || s.phase === "loading" ? "inline-block" : "none";
-    playBtn.style.display = s.phase === "playing" || s.phase === "loading" ? "none" : "inline-block";
-    playBtn.disabled = s.phase === "loading" || s.phase === "playing";
-  },
-  async (s: MatchState) => {
-    try {
-      await fetch("/api/matches", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          model_version: s.modelVersion,
-          delay_ms: s.delayMs,
-          player_name: "Challenger",
-          human_side: s.humanSide,
-          human_wins: s.humanWins,
-          ai_wins: s.aiWins,
-        }),
-      });
-      await refreshLeaderboard();
-    } catch {
-      // ignore
-    }
-  }
-);
+function updateClickOverlay() {
+  const playing = arena.state.phase === "playing";
+  clickOverlay.hidden = !playing || document.pointerLockElement === hostCanvas;
+}
 
+function onState(s: MatchState) {
+  hudHumanScore.textContent = String(s.humanWins);
+  hudAiScore.textContent = String(s.aiWins);
+  renderPips(pips, s);
+  if (s.phase === "loading") loadingText.textContent = s.statusText;
+  loadingOverlay.hidden = s.phase !== "loading";
+  updateClickOverlay();
+}
+
+/** Where a finished match's share page lives: the 15 rounds in order (H = the player's, A = the AI's). */
+const sharePath = (s: MatchState) => `/s/${s.rounds.join("")}`;
+
+function onMatchEnd(s: MatchState) {
+  document.exitPointerLock?.();
+  const won = s.humanWins > s.aiWins;
+  resultTitle.textContent = won ? "You win" : "AI wins";
+  resultTitle.className = `result-title ${won ? "won" : "lost"}`;
+  resultScore.textContent = `${s.humanWins} – ${s.aiWins}`;
+  renderPips(resultPips, s);
+  lastResult = s;
+  // the card a shared link will show, drawn by the server from the same rounds
+  sharePreview.classList.remove("ready");
+  sharePreview.onload = () => sharePreview.classList.add("ready");
+  sharePreview.src = `${sharePath(s)}.png`;
+  resultOverlay.hidden = false;
+  againBtn.focus();
+  // every finished match is recorded, without a name
+  fetch("/api/matches", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      model_version: s.modelVersion,
+      delay_ms: s.delayMs,
+      human_side: s.humanSide,
+      human_wins: s.humanWins,
+      ai_wins: s.aiWins,
+    }),
+  }).catch(() => {});
+}
+
+const arena = new ArenaController(policy, hostCanvas, botFrame, onState, onMatchEnd);
 (window as any).__arena = arena;
 
-hostCanvas.addEventListener("mousedown", () => {
-  if (arena.state.phase === "playing") {
-    hostCanvas.focus();
-    if (document.pointerLockElement !== hostCanvas) {
-      Promise.resolve(hostCanvas.requestPointerLock?.()).catch(() => {});
-    }
-  }
-});
+/** Opens the Twitter composer with a link to this match's share page. */
+function shareScore() {
+  const s = lastResult;
+  if (!s) return;
+  const won = s.humanWins > s.aiWins;
+  const text = won
+    ? `I beat an AI model ${s.humanWins}-${s.aiWins} at Counter Strike!`
+    : `Lost to an AI model ${s.humanWins}-${s.aiWins} at Counter Strike :(`;
+  const url = `${location.origin}${sharePath(s)}`;
+  window.open(`https://twitter.com/intent/tweet?text=${encodeURIComponent(text)}&url=${encodeURIComponent(url)}`, "_blank", "noopener");
+}
 
-povBtn.addEventListener("click", () => {
-  botFrame.classList.toggle("hidden-pov");
-});
-
-scoresBtn.addEventListener("click", () => {
-  refreshLeaderboard();
-  scoresModal.style.display = "flex";
-});
-closeScoresBtn.addEventListener("click", () => {
-  scoresModal.style.display = "none";
-});
-scoresModal.addEventListener("click", (e) => {
-  if (e.target === scoresModal) scoresModal.style.display = "none";
-});
-
-stopBtn.addEventListener("click", () => {
-  document.exitPointerLock?.();
-  arena.stop();
-  playBtn.style.display = "inline-block";
-  playBtn.disabled = false;
-  stopBtn.style.display = "none";
-  statusLine.textContent = "Match ended. Click Play to rematch.";
-});
-
-playBtn.addEventListener("click", async () => {
+async function startMatch() {
+  lastResult = null;
+  resultOverlay.hidden = true;
+  errorOverlay.hidden = true;
+  clickOverlay.hidden = true;
+  lobby.hidden = true;
+  game.hidden = false; // before the engine starts: it sizes its canvas from the stage on screen
+  hudHumanScore.textContent = "0";
+  hudAiScore.textContent = "0";
+  loadingText.textContent = "Loading";
+  progressFill.style.width = "0%";
+  loadingOverlay.hidden = false;
   try {
-    playBtn.disabled = true;
-    progressWrap.style.display = "flex";
     const files = await loadGameAssets((msg, pct) => {
-      progressText.textContent = msg;
-      if (pct != null) progressFill.style.width = `${pct}%`;
+      loadingText.textContent = msg;
+      if (pct != null) progressFill.style.width = `${Math.round(pct * 0.8)}%`;
     });
-    progressWrap.style.display = "none";
-    await arena.startMatch(files, 5);
+    progressFill.style.width = "85%";
+    await arena.startMatch(files, TOTAL_ROUNDS);
+    progressFill.style.width = "100%";
     hostCanvas.focus();
   } catch (err) {
-    progressWrap.style.display = "none";
-    playBtn.style.display = "inline-block";
-    playBtn.disabled = false;
-    statusLine.textContent = `Error: ${err instanceof Error ? err.message : String(err)}`;
+    arena.stop();
+    loadingOverlay.hidden = true;
+    clickOverlay.hidden = true;
+    errorText.textContent = `Could not start: ${err instanceof Error ? err.message : String(err)}`;
+    errorOverlay.hidden = false;
   }
+}
+
+function grabMouse() {
+  if (arena.state.phase !== "playing") return;
+  arena.begin(); // round 1 starts on the first click
+  hostCanvas.focus();
+  if (document.pointerLockElement !== hostCanvas) {
+    Promise.resolve(hostCanvas.requestPointerLock?.()).catch(() => {});
+  }
+}
+
+function leaveToLobby() {
+  document.exitPointerLock?.();
+  arena.stop();
+  arena.state = { ...arena.state, phase: "idle" };
+  resultOverlay.hidden = true;
+  errorOverlay.hidden = true;
+  loadingOverlay.hidden = true;
+  clickOverlay.hidden = true;
+  showLobby();
+}
+
+// ---------- wiring ----------
+
+playBtn.addEventListener("click", () => {
+  if (modelReady) startMatch();
 });
+clickOverlay.addEventListener("click", grabMouse);
+hostCanvas.addEventListener("mousedown", grabMouse);
+document.addEventListener("pointerlockchange", () => {
+  // the engine can take the mouse by itself right after a click on the page (Play again): that counts as clicking in
+  if (document.pointerLockElement === hostCanvas) arena.begin();
+  updateClickOverlay();
+});
+
+shareBtn.addEventListener("click", shareScore);
+leaveBtn.addEventListener("click", leaveToLobby);
+lobbyBtn.addEventListener("click", leaveToLobby);
+errorBtn.addEventListener("click", () => location.reload()); // a half-started game cannot be restarted in place
+againBtn.addEventListener("click", () => startMatch());
+
+updatePlayButton();
+
+if (window.matchMedia("(pointer: coarse)").matches && !window.matchMedia("(any-pointer: fine)").matches) {
+  lobbyStatus.textContent = "Needs a mouse and keyboard.";
+}
 
 (async () => {
   try {
-    const meta = await policy.load((msg) => {
-      statusLine.textContent = msg;
-    });
-    modelBadge.innerHTML = `<span class="dot"></span>${meta.version} · ${meta.delay_ms}ms · ${policy.backend.toUpperCase()}`;
-    playBtn.textContent = "Play 1v1";
-    playBtn.disabled = false;
-    statusLine.textContent = "Ready — click Play 1v1 to spawn on aim_map.";
+    // a few tries: right after a new version of the site goes out, its files can be missing for a short while
+    for (let attempt = 1; ; attempt++) {
+      try {
+        await policy.load(() => {});
+        break;
+      } catch (err) {
+        if (attempt >= 5) throw err;
+        await new Promise((r) => setTimeout(r, 3000));
+      }
+    }
+    modelReady = true;
+    updatePlayButton();
   } catch (err) {
-    modelBadge.textContent = "Model load failed";
-    statusLine.textContent = `Failed to load model: ${err instanceof Error ? err.message : String(err)}`;
+    lobbyStatus.classList.add("is-error");
+    lobbyStatus.textContent = `Could not load the AI: ${err instanceof Error ? err.message : String(err)}`;
+    playBtn.textContent = "Unavailable";
   }
 })();

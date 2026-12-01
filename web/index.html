@@ -3,13 +3,90 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>CS 1.6 AI Challenge Arena — 160ms Pixels-Only RL Bot</title>
+    <title>Can you beat an AI model 1v1 at Counter Strike?</title>
+    <meta name="description" content="Play 15 rounds of Counter-Strike 1.6 against a neural network that plays from the screen." />
+    <meta name="theme-color" content="#141f35" />
     <script>
       Object.defineProperty(window, "devicePixelRatio", { get: () => 1, configurable: true });
     </script>
   </head>
   <body>
-    <div id="app"></div>
+    <!-- Lobby -->
+    <div id="lobby" class="lobby">
+      <div class="bg bg-map" aria-hidden="true"></div>
+      <div class="bg bg-focus" aria-hidden="true"></div>
+      <div class="bg bg-light" aria-hidden="true"></div>
+      <div class="bg bg-marks" aria-hidden="true"></div>
+      <div class="bg bg-grain" aria-hidden="true"></div>
+      <main class="lobby-main">
+        <h1>Can you beat an AI model 1v1 at Counter Strike?</h1>
+        <p class="lobby-sub">Model trained completely on my Mac Mini at home and plays with a 160ms reaction delay for fairness</p>
+        <div class="rule" aria-hidden="true"></div>
+        <button id="play-btn" class="btn-play" type="button" disabled>Loading</button>
+        <p id="lobby-status" class="lobby-status" role="status"></p>
+      </main>
+    </div>
+
+    <!-- Match -->
+    <div id="game" class="game" hidden>
+      <header class="hud">
+        <div class="hud-side hud-human">
+          <span class="hud-name" id="hud-name">You</span>
+          <span class="hud-score" id="hud-human-score">0</span>
+        </div>
+        <div class="pips" id="pips" aria-hidden="true"></div>
+        <div class="hud-side hud-ai">
+          <span class="hud-score" id="hud-ai-score">0</span>
+          <span class="hud-name">AI</span>
+        </div>
+        <div class="hud-actions">
+          <button id="leave-btn" class="btn-ghost" type="button">Leave</button>
+        </div>
+      </header>
+
+      <div class="stage-wrap">
+        <div class="stage" id="stage">
+          <canvas id="canvas" width="800" height="600" tabindex="0"></canvas>
+          <iframe id="bot-frame" src="/bot.html" width="640" height="480" tabindex="-1" aria-hidden="true"></iframe>
+
+          <div id="loading-overlay" class="overlay" hidden>
+            <div class="card">
+              <p id="loading-text" class="card-line">Loading</p>
+              <div class="progress"><div class="progress-fill" id="progress-fill"></div></div>
+            </div>
+          </div>
+
+          <button id="click-overlay" class="overlay overlay-click" type="button" hidden>
+            <span class="click-title">Click to play</span>
+            <span class="click-sub">WASD move · mouse aim · Esc to release</span>
+          </button>
+
+          <div id="result-overlay" class="overlay" hidden>
+            <div class="card">
+              <h2 id="result-title" class="result-title">You win</h2>
+              <p id="result-score" class="result-score">9 – 6</p>
+              <div class="pips pips-lg" id="result-pips" aria-hidden="true"></div>
+              <img id="share-preview" class="share-preview" alt="The card your shared link shows" width="1200" height="630" />
+              <button id="share-btn" class="btn-play btn-share" type="button">Share on Twitter</button>
+              <div class="result-actions">
+                <button id="again-btn" class="btn-ghost" type="button">Play again</button>
+                <button id="lobby-btn" class="btn-ghost" type="button">Exit</button>
+              </div>
+            </div>
+          </div>
+
+          <div id="error-overlay" class="overlay" hidden>
+            <div class="card">
+              <p id="error-text" class="card-line"></p>
+              <div class="result-actions">
+                <button id="error-btn" class="btn-play" type="button">Back</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

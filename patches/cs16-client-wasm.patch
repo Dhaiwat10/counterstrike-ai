@@ -36,15 +36,20 @@ index 4f5a9e8..c81535d 100644
  
  	return true;
 diff --git a/cl_dll/events/event_decal_reset.cpp b/cl_dll/events/event_decal_reset.cpp
-index fe6a15e..83092cc 100644
+index fe6a15e..8e5f71b 100644
 --- a/cl_dll/events/event_decal_reset.cpp
 +++ b/cl_dll/events/event_decal_reset.cpp
-@@ -36,7 +36,9 @@ extern TEMPENTITY *g_DeadPlayerModels[64];
+@@ -36,7 +36,14 @@ extern TEMPENTITY *g_DeadPlayerModels[64];
  
  void EV_DecalReset(event_args_s *args)
  {
 +#ifndef __EMSCRIPTEN__
  	gRenderAPI.R_ClearAllDecals( false );
++#else
++	// the render interface is not usable in the browser build; the effects API does the same job:
++	// index 0 removes every non-permanent decal, the other indices remove each decal texture by name slot
++	for ( int i = 0; i < 512; i++ )
++		gEngfuncs.pEfxAPI->R_DecalRemoveAll( i );
 +#endif
  
  	g_flRoundTime = gEngfuncs.GetClientTime();

@@ -48,7 +48,7 @@ the ladder is in `scripts/delay_ladder/` for reference (it also calls exam scrip
 ### 160 ms, against targets that keep moving
 
 The 160 ms model aimed at where a moving enemy had been 160 ms earlier, so anyone who kept strafing was hard for it to
-hit. The current model (update 35450, release `aim_map-delay160-lethal-update35450`, the one in the browser arena)
+hit. The current model (update 35450, release `aim_map-delay160-lethal-update35450`, the one in the [browser arena](https://cs.dhaiwat.com))
 sees two consecutive close-up frames instead of one, which lets it read a target's speed, and was trained to aim ahead
 of moving targets against a scripted opponent that strafes and shoots back. Most of this training ran on a rented
 Linux GPU machine ([docs/LINUX_CLOUD.md](docs/LINUX_CLOUD.md)). Final exam, about 2,000 rounds per model, both spawn

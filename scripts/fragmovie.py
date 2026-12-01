@@ -254,7 +254,8 @@ def main():
           + (f" ({len(dropped)} slower kills left out to fit {a.max_seconds:.0f} s: fastest kills kept)" if dropped else ""))
 
     intro = card(W, H, [("An AI that learned Counter-Strike 1.6 from pixels", 62, "Semibold", FG, 0),
-                        ("vs me. Its view." if is_human else f"vs a {opp} (test run). Its view.", 44, "Regular", DIM, 26)])
+                        ("vs me. Its view." if is_human else f"vs a{'n' if opp[:1].lower() in 'aeiou' else ''} {opp}. Its view.",
+                         44, "Regular", DIM, 26)])
     outro = card(W, H, [("Final score", 36, "Regular", DIM, 0),
                         (f"AI {final[0]} – {final[1]} {opp}", 96, "Semibold", FG, 18)])
     badge = ScoreBadge(W, H, opp)
