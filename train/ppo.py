@@ -256,7 +256,21 @@ def _worker(remote, scenario, seed, hw, fovea, knobs, rewards, res=(320, 240), p
             env.delay_steps = delay
 
     choose_round()
-    obs, info = env.reset(seed=seed)
+    for boot_try in range(4):
+        # the very first reset right after the engine boots can hang on the bot re-add (seen in ~1% of boots on a fast
+        # Linux box when many engines start at once): throw that engine away and boot a fresh one
+        try:
+            obs, info = env.reset(seed=seed)
+            break
+        except Exception as e:  # noqa: BLE001
+            if boot_try == 3:
+                raise
+            print(f"worker {seed}: first reset failed ({e!r}); booting a fresh engine", flush=True)
+            try:
+                env.close()
+            except Exception:  # noqa: BLE001
+                env.bridge = None
+            env._bot_applied = env._bot_level_applied = env._freeze_applied = None
 
     stack = int(rewards.get("fovea_stack", 1))
     prev_fov = [None]
@@ -849,7 +863,7 @@ def soft_bins(table, x):
 
 
 def teacher_loss_soft(lg, lab, fire_head=True, near_mult=1.0, near_deg=0.0, fire_out=None, pitch_deadband=0.0, step_w=None,
-                      mid_mult=1.0, mid_deg=0.0):
+                      mid_mult=1.0, mid_deg=0.0, fire_pos_only=False):
     """Copy the delayed oracle in full (lab[..., 9:13] = yaw turn deg, view-pitch turn deg, fire, valid): soft two-bin
     cross-entropy on the yaw and pitch heads plus cross-entropy on the attack head, averaged over valid steps
     (valid = both players alive, enemy on screen or not). Returns (loss, stats).
@@ -886,7 +900,13 @@ def teacher_loss_soft(lg, lab, fire_head=True, near_mult=1.0, near_deg=0.0, fire
         e = torch.hypot(lab[..., 9].reshape(-1), lab[..., 10].reshape(-1))
         per = per * (1.0 + (mid_mult - 1.0) * ((e >= near_deg) & (e < mid_deg)).float())
     fce = F.cross_entropy(la, fire, reduction="none")
-    if fire_out is not None:
+    if fire_out is not None and fire_pos_only:
+        # --teacher-fire-pos: only the steps where the teacher FIRES count (crosshair on its aim point, tap cadence free),
+        # averaged over those steps. "Shoot now" is taught; "do not shoot" is left to trial and error, because the
+        # teacher's strict on-target rule would otherwise teach a sloppier aimer never to fire (the earlier fire collapse).
+        wpos = valid * fire.float()
+        fire_out.append((fce * wpos).sum() / wpos.sum().clamp(min=1.0))
+    elif fire_out is not None:
         fire_out.append((fce * valid).sum() / n)
     elif fire_head:  # (off with --teacher-aim-only: the oracle's tap rule needs aim within ~9 units of the chest, which a
         per = per + fce  # sloppier aimer almost never meets -> "never fire")
@@ -1449,6 +1469,10 @@ def main():
     ap.add_argument("--teacher-lead", type=float, default=0.0,
                     help="with --teacher-present: the aim teacher leads a moving enemy by this many agent steps")
     ap.add_argument("--teacher-dz", type=float, default=0.0, help="the aim teacher aims this many units above the chest point")
+    ap.add_argument("--target-kl", type=float, default=0.0,
+                    help="stop an update's remaining gradient steps once KL(old || new) on a minibatch exceeds this (0 = off)")
+    ap.add_argument("--teacher-fire-pos", action="store_true",
+                    help="with --teacher-fire-coef: copy only the teacher's FIRE steps (on its aim point, cadence free), never its 'hold fire'")
     ap.add_argument("--teacher-mid-mult", type=float, default=1.0,
                     help="weight of teacher steps whose wanted turn is between --teacher-near-deg and --teacher-mid-deg")
     ap.add_argument("--teacher-mid-deg", type=float, default=0.0)
@@ -1969,7 +1993,10 @@ def main():
             mb = max(1, N // a.minibatches)
             ent_attack_mult = attack_mult_at(update, update0, att0, a.ent_attack_mult, a.ent_attack_ramp)
             head_w[i_att_l] = ent_attack_mult  # (1.0 = unchanged)
+            kl_stop = False
             for _ in range(1 if warm else a.epochs):
+                if kl_stop:
+                    break
                 np.random.shuffle(idx)
                 for s0 in range(0, N, mb):
                     j = torch.as_tensor(idx[s0:s0 + mb], device=dev)
@@ -2025,6 +2052,14 @@ def main():
                         stats["aux"].append(xloss.item())
                         continue
                     _, lp, ent_heads = dist_stats(lg, mask, A[j])
+                    # --target-kl: stop this update's remaining gradient steps once the policy has moved this far from
+                    # the one that collected the rollout (measured on this minibatch, before its own step). Many
+                    # minibatches per update (48 games) with a cold optimizer made one update jump by KL 0.5 and the
+                    # fire head collapse to "never fire" (2026-12-01).
+                    if a.target_kl > 0 and float((LP[j] - lp).mean()) > a.target_kl:
+                        stats["kl_stopped"].append(1.0)
+                        kl_stop = True
+                        break
                     ent = ent_heads.mean(-1)
                     adv_j = adv[j]
                     adv_j = (adv_j - adv_j.mean()) / (adv_j.std() + 1e-8)
@@ -2054,7 +2089,8 @@ def main():
                             tl, tst = teacher_loss_soft(lg.float(), AUX[j], fire_head=not a.teacher_aim_only,
                                                         near_mult=a.teacher_near_mult, near_deg=a.teacher_near_deg,
                                                         fire_out=fire_out, pitch_deadband=a.teacher_pitch_deadband, step_w=sw,
-                                                        mid_mult=a.teacher_mid_mult, mid_deg=a.teacher_mid_deg)
+                                                        mid_mult=a.teacher_mid_mult, mid_deg=a.teacher_mid_deg,
+                                                        fire_pos_only=a.teacher_fire_pos)
                             for key, val in tst.items():
                                 stats[key].append(val)
                             if fire_out:

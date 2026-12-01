@@ -366,10 +366,32 @@ class CS16Env(gym.Env):
         b = self.bridge
         skin, diff = self._bot_want
         team = 2 if self.scn.human_team == "T" else 1
-        b.command("yb_quota 0; yb kickall")
-        b.wait_until(lambda s: not any(p.connected for k, p in enumerate(s.players) if k != s.playernum), max_steps=3000)
-        b.command(f"yb_difficulty {diff}; yb add {diff} -1 {team} {skin}")
-        b.wait_until(lambda s: self._bots_ready(s) and self._others_alive(s), max_steps=3000)
+        from .bridge import BridgeError
+        # each command is retried: a kick or an add sent while the bot is still joining / respawning can be lost (seen once
+        # in ~120 game boots on Linux, where the engine runs several times faster than on the Mac)
+        for attempt in range(4):
+            b.command("yb_quota 0; yb kickall")
+            try:
+                b.wait_until(lambda s: not any(p.connected for k, p in enumerate(s.players) if k != s.playernum),
+                             max_steps=1500)
+                break
+            except BridgeError:
+                if attempt == 3:
+                    raise
+        for attempt in range(4):
+            b.command(f"yb_difficulty {diff}; yb add {diff} -1 {team} {skin}")
+            try:
+                b.wait_until(lambda s: self._bots_ready(s) and self._others_alive(s), max_steps=1500)
+                break
+            except BridgeError:
+                if attempt == 3:
+                    raise
+                b.command("yb_quota 0; yb kickall")  # a half-added bot: clear it before adding again
+                try:
+                    b.wait_until(lambda s: not any(p.connected for k, p in enumerate(s.players) if k != s.playernum),
+                                 max_steps=1500)
+                except BridgeError:
+                    pass
         self._bot_applied = self._bot_want
         self._bot_skin_now = skin
         self._freeze_applied = None  # a fresh bot: re-send the freeze state when it matters

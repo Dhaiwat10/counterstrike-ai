@@ -94,7 +94,7 @@ class Oracle:
         return a
 
 
-def make_agent(spec, env=None, device="mps"):
+def make_agent(spec, env=None, device="mps", fire_p=None):
     if spec.startswith("oracle"):
         kw = {}
         if ":" in spec:
@@ -103,7 +103,7 @@ def make_agent(spec, env=None, device="mps"):
                 kw[k] = v if k == "fire" else float(v)
         return lambda e: Oracle(e, **kw), (640, 480)
     from train.eval_agent import TorchAgent
-    ag = TorchAgent(spec, temperature=0.0, device=device)
+    ag = TorchAgent(spec, temperature=0.0, device=device, fire_p=fire_p)
     return (lambda e: ag), ag.res
 
 
@@ -143,9 +143,9 @@ def enemy_of(s):
 
 
 def run(spec, mode, side, rounds, delay, ex_interp, seed, max_dist=1050.0, min_dist=0.0, steps_path="", strafe_speed=None,
-        device="mps"):
+        device="mps", fire_p=None):
     from cs16env.nav import MAP_SPAWNS
-    factory, res = make_agent(spec, device=device)
+    factory, res = make_agent(spec, device=device, fire_p=fire_p)
     env, duel = build_env(mode, side, res, delay, ex_interp, max_dist, min_dist, strafe_speed)
     line = MAP_SPAWNS["aim_map"][side]
     agent = factory(env)
@@ -338,10 +338,12 @@ def main():
     ap.add_argument("--max-dist", type=float, default=1050.0)
     ap.add_argument("--min-dist", type=float, default=0.0)
     ap.add_argument("--device", default="mps")
+    ap.add_argument("--fire-p", default=None, help="greedy fire rule: a threshold on P(fire) (default 0.5 = argmax) or 'sample'")
     ap.add_argument("--out", default="")
     ap.add_argument("--steps", default="")
     a = ap.parse_args()
-    res = run(a.agent, a.mode, a.side, a.rounds, a.delay, a.ex_interp, a.seed, a.max_dist, a.min_dist, a.steps, device=a.device)
+    res = run(a.agent, a.mode, a.side, a.rounds, a.delay, a.ex_interp, a.seed, a.max_dist, a.min_dist, a.steps, device=a.device, fire_p=a.fire_p)
+    res["fire_p"] = a.fire_p
     if a.out:
         p = Path(a.out)
         p.parent.mkdir(parents=True, exist_ok=True)

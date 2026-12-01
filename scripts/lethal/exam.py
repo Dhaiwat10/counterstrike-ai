@@ -33,10 +33,19 @@ COLS = ("win_rate", "loss_rate", "t_first_shot_s", "t_first_hit_s", "t_kill_s", 
         "fire_err_med_deg", "dmg_per_fire_step", "opening_past", "no_contact")
 
 
+def eval_device():
+    """Where the exam's agents run. On the Mac: the GPU (mps). On a Linux box: the CPU with 2 threads per agent: a
+    dozen single-frame agents sharing one CUDA GPU time-slice it badly (the box's first exam took longer than the
+    Mac's), while the box has cores to spare. CS16_EVAL_DEVICE overrides."""
+    import platform
+    return os.environ.get("CS16_EVAL_DEVICE") or ("cpu" if platform.system() == "Linux" else "mps")
+
+
 def run_exam(ckpt, tag, size="quick", par=10, delay=0.16):
     d = OUT / "exams" / tag
     d.mkdir(parents=True, exist_ok=True)
-    env = dict(os.environ, PYTHONPATH=str(ROOT))
+    dev = eval_device()
+    env = dict(os.environ, PYTHONPATH=str(ROOT), **({"OMP_NUM_THREADS": "2", "MKL_NUM_THREADS": "2"} if dev == "cpu" else {}))
     todo = [(n, m, sd, (rq if size == "quick" else rf), seed) for n, m, sd, rq, rf, seed in ROWS if (rq if size == "quick" else rf) > 0]
     todo.sort(key=lambda r: -r[3] * (3 if r[1][:3] in ("bot", "pee", "hol", "ste", "jig") else 1))  # longest first
     running, t0 = [], time.time()
@@ -48,7 +57,7 @@ def run_exam(ckpt, tag, size="quick", par=10, delay=0.16):
                 continue
             lg = open(d / f"{n}.log", "w")
             p = subprocess.Popen([str(ROOT / ".venv/bin/python"), str(ROOT / "scripts/lethal/diag_engage.py"), "--agent", ckpt,
-                                  "--mode", m, "--side", sd, "--rounds", str(rounds), "--seed", str(seed), "--delay", str(delay),
+                                  "--mode", m, "--side", sd, "--rounds", str(rounds), "--seed", str(seed), "--delay", str(delay), "--device", dev,
                                   "--out", str(d / f"{n}.json")], stdout=lg, stderr=subprocess.STDOUT, env=env, cwd=ROOT)
             running.append((n, p, lg, 1))
             time.sleep(2.0)

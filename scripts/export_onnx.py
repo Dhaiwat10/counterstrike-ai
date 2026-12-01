@@ -82,6 +82,7 @@ def export_checkpoint(
     delay_ms: int = 160,
     ex_interp: float = 0.01,
     quantize: str = "int8",
+    fire_p: float | None = None,
 ) -> dict:
     ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     a = ck["args"]
@@ -184,6 +185,9 @@ def export_checkpoint(
         "hw": list(hw),
         "fovea": fovea,
         "fovea_stack": stack,
+        # greedy fire rule for players of this model: fire when P(fire) exceeds this (None = argmax, i.e. 0.5);
+        # see train/eval_agent.py TorchAgent.fire_p
+        "fire_p": fire_p if fire_p is not None else a.get("fire_p"),
         "res": list(res),
         "act_hist": K,
         "move_hist": move_hist,
@@ -211,8 +215,10 @@ def main():
     ap.add_argument("--delay-ms", type=int, default=160)
     ap.add_argument("--ex-interp", type=float, default=0.01)
     ap.add_argument("--quantize", default="fp16", choices=("none", "fp16", "int8"))
+    ap.add_argument("--fire-p", type=float, default=None,
+                    help="greedy fire rule written to the metadata: fire when P(fire) exceeds this (default: argmax)")
     a = ap.parse_args()
-    export_checkpoint(a.ckpt, a.out, a.version, a.delay_ms, a.ex_interp, a.quantize)
+    export_checkpoint(a.ckpt, a.out, a.version, a.delay_ms, a.ex_interp, a.quantize, a.fire_p)
 
 
 if __name__ == "__main__":

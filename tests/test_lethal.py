@@ -191,3 +191,30 @@ def test_vel_labels():
 if __name__ == "__main__":
     test_fovea_stack_resume_parity()
     test_vel_labels()
+
+
+def test_teacher_fire_pos_only():
+    torch.manual_seed(0)
+    lg = torch.zeros(1, 4, sum(NVEC))
+    lab = torch.zeros(1, 4, N_LABELS)
+    lab[..., 12] = 1.0
+    lab[0, :, 11] = torch.tensor([1.0, 0.0, 0.0, 1.0])     # the teacher fires on steps 0 and 3
+    for t in range(4):
+        lab[0, t, 6], lab[0, t, 7] = NVEC[0] // 2, NVEC[1] // 2
+    ia = sum(NVEC[:4])                                     # attack head logits: [hold, fire]
+    lg[0, :, ia + 1] = torch.tensor([-2.0, -2.0, 3.0, 3.0])  # P(fire) low on steps 0-1, high on 2-3
+    lg.requires_grad_(True)
+    out = []
+    teacher_loss_soft(lg, lab, fire_head=False, fire_out=out, fire_pos_only=True)
+    out[0].backward()
+    g = lg.grad[0, :, ia + 1]
+    assert g[0] < 0 and g[3] < 0, "fire steps must push P(fire) up"
+    assert g[1] == 0 and g[2] == 0, "the teacher's hold-fire steps must not touch the fire head"
+    both = []
+    teacher_loss_soft(lg.detach(), lab, fire_head=False, fire_out=both)
+    assert abs(out[0].item() - both[0].item()) > 1e-3     # (the two-sided loss also counts steps 1 and 2)
+    print("[PASS] positive-only fire teacher")
+
+
+if __name__ == "__main__":
+    test_teacher_fire_pos_only()

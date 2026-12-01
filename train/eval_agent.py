@@ -26,11 +26,14 @@ from cs16env.vision import views_from_frame
 
 
 class TorchAgent:
-    def __init__(self, ckpt: str, temperature: float = 1.0, device: str = "mps", decode: str = "argmax"):
+    def __init__(self, ckpt: str, temperature: float = 1.0, device: str = "mps", decode: str = "argmax", fire_p=None):
         ck = torch.load(ckpt, map_location="cpu")
         a = ck["args"]
         self.hw = tuple(a["hw"])
-        self.dev = torch.device(device if (device != "mps" or torch.backends.mps.is_available()) else "cpu")
+        # "mps" (the default) = the local accelerator: MPS on the Mac, CUDA on a Linux GPU box, else the CPU
+        if device == "mps" and not torch.backends.mps.is_available():
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+        self.dev = torch.device(device)
         self.fovea = int(a.get("fovea", 0))
         self.res = tuple(a.get("res", (320, 240)))  # render resolution this policy was trained at
         self.K = int(a.get("act_hist", 0))  # policies trained with --act-hist see their own last K actions
@@ -50,6 +53,13 @@ class TorchAgent:
         # likely, but each less likely than +-1 deg, then gives a small turn instead of alternating +-1 deg)
         assert decode in ("argmax", "median")
         self.decode = decode
+        # greedy play only: how the FIRE head is decoded. None = argmax (fire when P(fire) > 0.5, the old behaviour);
+        # a number = fire when P(fire) exceeds it; "sample" = fire with probability P(fire), as in training. Training
+        # samples every head, so a fire probability that sits at 0.3-0.45 on target fires often there but never under
+        # argmax: the greedy model stood aimed at an enemy without shooting (2026-12-01).
+        self.fire_p = ck["args"].get("fire_p") if fire_p is None else fire_p
+        if isinstance(self.fire_p, str) and self.fire_p != "sample":
+            self.fire_p = float(self.fire_p)
         self.state = None
         self.hist = None
         self.mhist = None
@@ -93,6 +103,9 @@ class TorchAgent:
         for k, p in enumerate(Policy.split(lg[0, 0])):
             if not self.mask[k]:  # head not learned by this policy: "no input"
                 out.append(IDLE[k])
+            elif self.temp <= 0 and k == 4 and self.fire_p is not None:
+                pf = float(torch.softmax(p.float(), -1)[1])
+                out.append(int(torch.rand(()).item() < pf) if self.fire_p == "sample" else int(pf > self.fire_p))
             elif self.temp <= 0:
                 if self.decode == "median" and k in (0, 1):
                     out.append(int((torch.cumsum(torch.softmax(p.float(), -1), -1) < 0.5).sum().clamp(max=p.shape[-1] - 1)))

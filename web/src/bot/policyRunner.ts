@@ -27,6 +27,8 @@ export interface ModelMeta {
   fovea: number;
   /** 2 = the model also sees the previous decision step's crosshair crop (6 channels); absent/1 = one frame. */
   fovea_stack?: number;
+  /** Greedy fire rule: fire when P(fire) exceeds this. Absent/null = argmax (0.5). Mirrors TorchAgent.fire_p. */
+  fire_p?: number | null;
   res: [number, number];
   act_hist: number;
   move_hist: boolean;
@@ -249,6 +251,10 @@ export class PolicyRunner {
       const n = NVEC[h];
       if (!this.mask[h]) {
         raw.push(n > 2 ? Math.floor(n / 2) : 0);
+      } else if (h === 4 && typeof this.meta.fire_p === "number") {
+        // fire head with a threshold on P(fire) instead of argmax (two logits: [hold, fire])
+        const pFire = 1 / (1 + Math.exp(logits[off] - logits[off + 1]));
+        raw.push(pFire > this.meta.fire_p ? 1 : 0);
       } else {
         let bestI = 0;
         let bestV = -Infinity;
