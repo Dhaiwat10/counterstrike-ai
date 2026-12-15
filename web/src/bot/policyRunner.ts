@@ -4,6 +4,7 @@
  * Strictly pixels-only + own action/move history + fixed observation delay ring buffer (default 160 ms = 4 steps @ 25 Hz).
  */
 import * as ort from "onnxruntime-web";
+import { CoverMovement, MovementRecovery } from "./movementRecovery";
 
 export const YAW_TABLE = new Float32Array([
   -48, -36, -24, -16, -8, -4, -2, -1, -0.5, -0.25, 0,
@@ -72,6 +73,8 @@ export class PolicyRunner {
   private hState!: Float32Array;
   private cState!: Float32Array;
   private epoch = 0;
+  private recovery = new MovementRecovery();
+  private cover = new CoverMovement();
   public lastStepMs = 0;
 
   // Offscreen 2D canvases for fast GPU-accelerated 640x480 -> 160x120 periphery + 80x80 fovea extraction
@@ -150,6 +153,8 @@ export class PolicyRunner {
 
   reset(): void {
     this.epoch++;
+    this.recovery.reset();
+    this.cover.reset();
     const K = this.meta.act_hist;
     const H = this.meta.hidden;
     this.hist = new Float32Array(Math.max(1, 3 * K));
@@ -242,6 +247,7 @@ export class PolicyRunner {
     }
 
     const logits = new Float32Array(out.logits.data as Float32Array);
+    const advance = out.advance ? new Float32Array(out.advance.data as Float32Array) : null;
     this.hState = new Float32Array(out.h_out.data as Float32Array);
     this.cState = new Float32Array(out.c_out.data as Float32Array);
 
@@ -272,6 +278,28 @@ export class PolicyRunner {
         raw.push(bestI);
       }
       off += n;
+    }
+
+    // Both movement heads use the same delayed visual history. Only switch
+    // the forward/back decision, leaving the lateral head in control of spacing.
+    if (advance && this.mask[2] && this.cover.useAdvance(!!raw[4])) {
+      raw[2] = advance.indexOf(Math.max(...advance));
+    }
+
+    // Prefer the model's higher-scoring lateral direction if it gets stuck.
+    // Record the actual movement below so the next inference sees what happened.
+    if (raw[4] || !this.mask[2] || !this.mask[3]) {
+      this.recovery.reset();
+    } else {
+      const sideOffset = NVEC[0] + NVEC[1] + NVEC[2];
+      const preferred = logits[sideOffset + 1] > logits[sideOffset + 2] ? 1 : 2;
+      const move = this.recovery.step(delayed.periph, raw[2], raw[3], preferred);
+      if (move === "release") {
+        raw[3] = 0;
+      } else if (move) {
+        raw[2] = move === "advance" ? 1 : 0;
+        raw[3] = move === "advance" ? 0 : move;
+      }
     }
 
     // Shift action & movement history (most recent first)
