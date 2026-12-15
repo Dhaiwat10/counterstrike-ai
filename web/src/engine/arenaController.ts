@@ -41,6 +41,7 @@ export class ArenaController {
   private finishTimer: number | null = null;
   /** Round 1 starts only when the player has clicked into the game (begin()). */
   private begun = false;
+  private paused = false;
   /** How many times the AI has spawned since it connected (counted even before the match has begun). */
   private botSpawns = 0;
   /** The engines were left mid-game by an earlier match: begin() has to restart the round first. */
@@ -189,8 +190,8 @@ export class ArenaController {
       this.pauseTimer = null;
     }
     if (this.hostXash && this.botXash) {
-      // both engines are up from an earlier match: wake them and start over
-      this.setEnginesPaused(false);
+      // Replays wait for the same click as the first match. begin() wakes both engines.
+      this.setEnginesPaused(true);
       this.policy.reset();
       this.emit({
         phase: "playing",
@@ -202,7 +203,6 @@ export class ArenaController {
       });
       this.startBotLoop();
       this.needsRestart = true; // the last match left both players wherever they were
-      this.begin();
       return;
     }
     if (this.hostXash || this.botXash) throw new Error("the game did not start cleanly; reload the page");
@@ -420,13 +420,34 @@ export class ArenaController {
     this.startBotLoop();
   }
 
+  get hasBegun() {
+    return this.begun;
+  }
+
+  get isPaused() {
+    return this.paused;
+  }
+
+  /** Losing the mouse must not leave a live opponent behind the resume screen. */
+  pause() {
+    if (!this.begun || this.paused || this.state.phase !== "playing" || this.finishTimer !== null) return;
+    this.paused = true;
+    this.setEnginesPaused(true);
+  }
+
   /**
    * Start round 1. Called when the player first clicks into the game, so nobody is shot while still reading the
    * screen. After a fresh start both players already stand on their spawns in frozen engines, so play simply
    * resumes. After an earlier match the round is restarted first.
    */
   begin() {
-    if (this.begun || this.state.phase !== "playing") return;
+    if (this.state.phase !== "playing") return;
+    if (this.paused) {
+      this.paused = false;
+      this.setEnginesPaused(false);
+      return;
+    }
+    if (this.begun) return;
     this.begun = true;
     this.setEnginesPaused(false);
     this.releaseBotKeys();
@@ -538,11 +559,11 @@ export class ArenaController {
   private startBotLoop() {
     this.stopBotLoop();
     this.botTimer = window.setInterval(async () => {
-      if (this.stepping || !this.botRoundActive || !this.botXash || !this.botCanvas || this.state.phase !== "playing") return;
+      if (this.paused || this.stepping || !this.botRoundActive || !this.botXash || !this.botCanvas || this.state.phase !== "playing") return;
       this.stepping = true;
       try {
         const act = await this.policy.step(this.botCanvas);
-        if (act && this.botRoundActive) {
+        if (act && this.botRoundActive && !this.paused) {
           this.applyBotAction(act);
         }
         if (Math.random() < 0.2) {
@@ -668,6 +689,7 @@ export class ArenaController {
   /** Halt play: the AI stops, sound is cut and both engines are frozen where they are. They stay loaded. */
   stop() {
     this.startToken++;
+    this.paused = false;
     this.stopBotLoop();
     this.botRoundActive = false;
     this.begun = false;

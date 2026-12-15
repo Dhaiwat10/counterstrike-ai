@@ -43,6 +43,11 @@
           <button id="leave-btn" class="btn-ghost" type="button">Leave</button>
         </div>
       </header>
+      <div id="keyboard-warning" role="alert" hidden>
+        <span><kbd>Ctrl</kbd> + <kbd>W</kbd> may close this tab.</span>
+        <button id="retry-lock" type="button">Retry keyboard lock</button>
+        <button id="continue-unlocked" type="button">Play without keyboard lock</button>
+      </div>
 
       <div class="stage-wrap">
         <div class="stage" id="stage">
@@ -57,8 +62,13 @@
           </div>
 
           <button id="click-overlay" class="overlay overlay-click" type="button" hidden>
-            <span class="click-title">Click to play</span>
-            <span class="click-sub">WASD move · mouse aim · Esc to release</span>
+            <span id="click-title" class="click-title" role="status">Click to play</span>
+            <span class="click-sub">
+              <span><kbd>WASD</kbd> Move</span>
+              <span><kbd>Ctrl</kbd> Hold to crouch</span>
+              <span><kbd>Mouse</kbd> Aim</span>
+              <span><kbd>Esc</kbd> Pause</span>
+            </span>
           </button>
 
           <div id="result-overlay" class="overlay" hidden>
@@ -79,7 +89,7 @@
             <div class="card">
               <p id="error-text" class="card-line"></p>
               <div class="result-actions">
-                <button id="error-btn" class="btn-play" type="button">Back</button>
+                <button id="error-btn" class="btn-play" type="button">Reload game</button>
               </div>
             </div>
           </div>
