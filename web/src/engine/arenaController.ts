@@ -297,6 +297,10 @@ export class ArenaController {
       `name "${safeName}"`,
       "m_rawinput 1",
       "in_mouse 1",
+      // Keep the player's view steadier while strafing and let high-refresh
+      // browsers render more often. Leave the AI's training view unchanged.
+      "cl_bob 0.002",
+      "fps_max 240",
       "+mlook",
       "sensitivity 2.5",
       "volume 0.7", // the packed config.cfg comes from the training setup, where sound is off
