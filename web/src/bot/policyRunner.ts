@@ -81,7 +81,7 @@ export class PolicyRunner {
   private foveaCtx!: CanvasRenderingContext2D;
 
   async load(onStatus?: (msg: string) => void): Promise<ModelMeta> {
-    onStatus?.("Checking latest model version...");
+    onStatus?.("Finding your opponent…");
     // `?model=NAME` loads models/NAME.meta.json instead of latest.json: a way to try an uploaded model on a preview
     // deployment before latest.json (shared with production) points at it.
     const pick = new URLSearchParams(location.search).get("model");
@@ -94,7 +94,7 @@ export class PolicyRunner {
     this.meta = (await metaResp.json()) as ModelMeta;
 
     const modelUrl = `${modelRoot}/${this.meta.file}`;
-    onStatus?.(`Downloading ${this.meta.version} (${(this.meta.bytes / 1048576).toFixed(1)} MB)...`);
+    onStatus?.(`Loading the AI (${(this.meta.bytes / 1048576).toFixed(1)} MB)…`);
     const modelBytes = await this.fetchCachedModel(modelUrl, this.meta.sha256);
 
     this.periphCanvas.width = this.meta.hw[1];
@@ -111,9 +111,9 @@ export class PolicyRunner {
     ort.env.wasm.wasmPaths = "/api/r2/ort/1.31.1/";
     ort.env.wasm.numThreads = Math.min(4, navigator.hardwareConcurrency || 2);
 
-    onStatus?.("Initializing WebGPU inference session...");
     try {
       if ("gpu" in navigator) {
+        onStatus?.("Starting the AI on your GPU…");
         this.session = await ort.InferenceSession.create(modelBytes, {
           executionProviders: ["webgpu"],
           graphOptimizationLevel: "all",
@@ -123,7 +123,7 @@ export class PolicyRunner {
         throw new Error("WebGPU unavailable");
       }
     } catch {
-      onStatus?.("WebGPU unavailable, using WASM SIMD inference...");
+      onStatus?.("Starting the AI on your CPU…");
       this.session = await ort.InferenceSession.create(modelBytes, {
         executionProviders: ["wasm"],
         graphOptimizationLevel: "all",
@@ -136,18 +136,23 @@ export class PolicyRunner {
   }
 
   private async fetchCachedModel(url: string, sha: string): Promise<ArrayBuffer> {
-    if ("caches" in window) {
-      const cache = await caches.open("cs16-ai-models-v1");
-      const key = `${url}?sha=${sha}`;
-      const hit = await cache.match(key);
-      if (hit) return hit.arrayBuffer();
-      const resp = await fetch(url);
-      if (!resp.ok) throw new Error(`Model download failed (${resp.status})`);
-      await cache.put(key, resp.clone());
-      return resp.arrayBuffer();
+    const key = `${url}?sha=${sha}`;
+    let cache: Cache | undefined;
+    try {
+      cache = await window.caches?.open("cs16-ai-models-v1");
+      const hit = await cache?.match(key);
+      if (hit) return await hit.arrayBuffer();
+    } catch {
+      // Blocked storage or an unreadable entry should behave like a miss.
+      cache = undefined;
     }
     const resp = await fetch(url);
     if (!resp.ok) throw new Error(`Model download failed (${resp.status})`);
+    try {
+      await cache?.put(key, resp.clone());
+    } catch {
+      // Quota and storage permissions are independent of the download.
+    }
     return resp.arrayBuffer();
   }
 
