@@ -7,7 +7,7 @@ const vite = await createServer({
   server: { middlewareMode: true, hmr: false, watch: null },
   optimizeDeps: { noDiscovery: true },
 });
-const { CoverMovement, MovementRecovery } = await vite.ssrLoadModule("/src/bot/movementRecovery.ts")
+const { CoverMovement, HeadingRecovery, MovementRecovery, PeekTiming } = await vite.ssrLoadModule("/src/bot/movementRecovery.ts")
   .finally(() => vite.close());
 
 const still = new Uint8Array(96);
@@ -19,8 +19,11 @@ test("cover holds at the opening and requires recent repeated visual responses",
   assert.equal(cover.useAdvance(true), false);
   for (let i = 0; i < 16; i++) assert.equal(cover.useAdvance(false), false);
   assert.equal(cover.useAdvance(true), false);
+  assert.equal(cover.useAdvance(true), false); // two adjacent responses
+  assert.equal(cover.useAdvance(false), false);
+  assert.equal(cover.useAdvance(false), false);
   assert.equal(cover.useAdvance(true), true);
-  for (let i = 1; i < 35; i++) assert.equal(cover.useAdvance(false), true);
+  for (let i = 1; i < 30; i++) assert.equal(cover.useAdvance(false), true);
   assert.equal(cover.useAdvance(false), false);
   cover.reset();
   for (let i = 0; i < 100; i++) assert.equal(cover.useAdvance(true), false);
@@ -198,4 +201,83 @@ test("only sustained reversals against a stationary view produce a bounded sides
   }
   for (let i = 0; i < 49; i++) assert.equal(recovery.step(still, 1 + i % 2, 0, 2), 0);
   assert.equal(recovery.step(still, 2, 0, 2), 1, "try the other direction on a repeat stall");
+});
+
+function headingSequence(t) {
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const heading = new HeadingRecovery();
+  const step = (yaw = 0, response = false, ms = 50) => {
+    now += ms;
+    return heading.step(yaw, response);
+  };
+  const turnAway = () => {
+    for (const yaw of [48, 48, 24, 0, 0, 0, 0, 0]) assert.equal(step(yaw), yaw);
+  };
+  return { heading, step, turnAway };
+}
+
+test("brief looks pass through, sustained turns return to the opening lane", t => {
+  const { heading, step, turnAway } = headingSequence(t);
+  turnAway();
+  assert.equal(step(-24, false, 49), -24); // 299 ms, now at 96 degrees
+  for (let i = 0; i < 8; i++) assert.equal(step(), 0);
+  heading.reset();
+  turnAway();
+  assert.equal(step(16), -8); // 112 degrees
+  assert.equal(step(-24), -24); // let the policy return at its own pace
+  for (let i = 0; i < 5; i++) assert.equal(step(-.25), -8); // 48 degrees
+  for (let i = 0; i < 6; i++) assert.equal(step(), -4); // 24 degrees
+  assert.equal(step(4), 4);
+});
+
+test("a policy response overrides recovery immediately and for one second", t => {
+  const { step, turnAway } = headingSequence(t);
+  turnAway();
+  assert.equal(step(), -8);
+  assert.equal(step(8, true), 8);
+  for (let i = 1; i < 20; i++) assert.equal(step(), 0);
+  assert.equal(step(), -8);
+});
+
+test("heading wraps at 180 degrees, pauses clear dwell and rounds reset orientation", t => {
+  const { heading, step } = headingSequence(t);
+  for (const sign of [1, -1]) {
+    for (let i = 0; i < 4; i++) assert.equal(step(48 * sign), 48 * sign);
+    for (let i = 0; i < 4; i++) assert.equal(step(), 0);
+    assert.equal(step(), 8 * sign); // 192 degrees wraps to -168
+    assert.equal(step(0, false, 5000), 0);
+    for (let i = 0; i < 5; i++) assert.equal(step(), 0);
+    assert.equal(step(), 8 * sign);
+    heading.reset();
+    for (let i = 0; i < 8; i++) assert.equal(step(), 0);
+  }
+});
+
+test("sideways reveals settle for one observation delay without forcing a reversal", t => {
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const peek = new PeekTiming();
+  function frame(x, side = 1, yaw = 0, delay = 4) {
+    now += 40;
+    const view = new Uint8Array(80 * 60 * 3);
+    for (let y = 0; y < 60; y++) view.fill(120, 3 * (80 * y + x), 3 * (80 * y + 80));
+    return peek.shouldPause(view, 80, side, yaw, delay);
+  }
+  for (const side of [1, 2]) {
+    peek.reset();
+    const dir = side === 1 ? 1 : -1;
+    for (const x of [0, 2, 4, 8]) assert.equal(frame(40 + dir * x, side), false);
+    for (let i = 0; i < 4; i++) assert.equal(frame(40 + dir * 16, side), true);
+    assert.equal(frame(40 + dir * 16, side), false);
+  }
+  for (const cancel of [0, 2]) {
+    peek.reset();
+    for (const x of [40, 42, 44, 48, 56]) frame(x);
+    assert.equal(frame(56, cancel), false);
+  }
+  peek.reset();
+  for (let i = 0; i < 32; i++) assert.equal(frame(40), false);
+  for (const x of [40, 42, 44, 48, 56]) assert.equal(frame(x, 1, 8), false);
+  for (const x of [40, 42, 44, 48, 56]) assert.equal(frame(x, 1, 0, 0), false);
 });

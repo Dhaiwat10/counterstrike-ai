@@ -2,20 +2,22 @@
 // policy's own visual response is a proxy for contact, not a visibility oracle.
 export class CoverMovement {
   private step = 0;
+  private firstResponse = -Infinity;
   private lastResponse = -Infinity;
   private advanceUntil = -Infinity;
 
   reset() {
     this.step = 0;
-    this.lastResponse = this.advanceUntil = -Infinity;
+    this.firstResponse = this.lastResponse = this.advanceUntil = -Infinity;
   }
 
   useAdvance(response: boolean): boolean {
     const now = this.step++;
     if (response) {
-      // At 25 Hz, require two responses within 600 ms. Give up the advance
-      // after 1.4 s without confirmation. Open each round on the cover line.
-      if (now - this.lastResponse <= 15) this.advanceUntil = now + 35;
+      // Require evidence spanning a full 160 ms observation delay. A pair
+      // of adjacent responses to the same glimpse is not enough to commit.
+      if (now - this.lastResponse > 15) this.firstResponse = now;
+      if (now - this.firstResponse >= 4) this.advanceUntil = now + 30;
       this.lastResponse = now;
     }
     return now >= 100 && now < this.advanceUntil;
@@ -168,5 +170,109 @@ export class MovementRecovery {
     this.neutral = 0;
     this.remaining = 24;
     return this.sideways;
+  }
+}
+
+// Estimate the change from the opening view using our own yaw commands only.
+// A short glance is fine. Ease back to the opening lane after a sustained turn away.
+export class HeadingRecovery {
+  private yaw = 0;
+  private awaySince = Infinity;
+  private lastStep = -Infinity;
+  private responseUntil = -Infinity;
+  private correction = 0;
+
+  reset() {
+    this.yaw = this.correction = 0;
+    this.awaySince = Infinity;
+    this.lastStep = this.responseUntil = -Infinity;
+  }
+
+  step(proposedYawDegrees: number, response: boolean): number {
+    const now = performance.now();
+    if (now - this.lastStep > 250) {
+      // Time spent paused is not evidence. Keep the current heading.
+      this.awaySince = Infinity;
+      this.correction = 0;
+    }
+    this.lastStep = now;
+    if (response) this.responseUntil = now + 1000;
+    if (now < this.responseUntil || Math.abs(this.yaw) <= 24) {
+      this.correction = 0;
+    } else if (!this.correction && now - this.awaySince >= 300) {
+      this.correction = -Math.sign(this.yaw) * 8;
+    }
+
+    // Ease off near the original view. Preserve a faster natural return.
+    const turn = Math.abs(this.yaw) <= 48 ? this.correction / 2 : this.correction;
+    const applied = turn > 0 ? Math.max(turn, proposedYawDegrees)
+      : turn < 0 ? Math.min(turn, proposedYawDegrees) : proposedYawDegrees;
+    this.yaw += applied;
+    if (this.yaw > 180) this.yaw -= 360;
+    if (this.yaw < -180) this.yaw += 360;
+    this.awaySince = Math.abs(this.yaw) > 100 ? Math.min(this.awaySince, now) : Infinity;
+    return applied;
+  }
+}
+
+// During a sideways move a nearby vertical edge can slide out of the
+// center. Briefly let the delayed frames catch up before moving farther.
+export class PeekTiming {
+  private side = 0;
+  private edge = 0;
+  private steps = 0;
+  private hold = 0;
+  private next = 0;
+  private last = -Infinity;
+
+  reset() {
+    this.side = this.steps = this.hold = this.next = 0;
+    this.last = -Infinity;
+  }
+
+  // Zero side cancels a peek, including when the policy chooses to advance.
+  shouldPause(view: Uint8Array, width: number, side: number, yaw: number, delay: number): boolean {
+    const now = performance.now();
+    if (now - this.last > 250) this.reset();
+    this.last = now;
+    if (!side || side !== this.side || Math.abs(yaw) > 2) {
+      this.steps = this.hold = 0;
+      this.side = side;
+    }
+    if (!side || !delay || Math.abs(yaw) > 2) return false;
+    if (this.hold) {
+      this.hold--;
+      return true;
+    }
+    if (now < this.next) return false;
+
+    // Sample the middle of the screen, excluding HUD and sky. Positive
+    // offsets mean the edge is moving right during a left strafe, or vice versa.
+    const height = view.length / (3 * width);
+    let score = 0, edge = 0;
+    for (let x = Math.ceil(width / 8); x < width * 7 / 8; x += 2) {
+      let contrast = 0;
+      for (let y = Math.floor(height * .3); y < height * .7; y += 3) {
+        const i = 3 * (y * width + x) + 1;
+        contrast += Math.abs(view[i + 3] - view[i - 3]);
+      }
+      if (contrast > score) {
+        score = contrast;
+        edge = (x / width - .5) * (side === 1 ? 1 : -1);
+      }
+    }
+    if (score < height * 3 || this.steps >= 12) this.steps = 0;
+    if (!this.steps) {
+      if (score >= height * 3 && Math.abs(edge) < .18) {
+        this.edge = edge;
+        this.steps = 1;
+      }
+      return false;
+    }
+    if (++this.steps < 5 || edge < .12 || edge - this.edge < .12) return false;
+    this.steps = 0;
+    this.hold = Math.min(4, delay) - 1;
+    this.next = now + 1000;
+    return true;
   }
 }

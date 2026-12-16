@@ -4,7 +4,7 @@
  * Strictly pixels-only + own action/move history + fixed observation delay ring buffer (default 160 ms = 4 steps @ 25 Hz).
  */
 import * as ort from "onnxruntime-web";
-import { CoverMovement, MovementRecovery } from "./movementRecovery";
+import { CoverMovement, HeadingRecovery, MovementRecovery, PeekTiming } from "./movementRecovery";
 
 export const YAW_TABLE = new Float32Array([
   -48, -36, -24, -16, -8, -4, -2, -1, -0.5, -0.25, 0,
@@ -75,6 +75,8 @@ export class PolicyRunner {
   private epoch = 0;
   private recovery = new MovementRecovery();
   private cover = new CoverMovement();
+  private heading = new HeadingRecovery();
+  private peek = new PeekTiming();
   public lastStepMs = 0;
 
   // Offscreen 2D canvases for fast GPU-accelerated 640x480 -> 160x120 periphery + 80x80 fovea extraction
@@ -155,6 +157,8 @@ export class PolicyRunner {
     this.epoch++;
     this.recovery.reset();
     this.cover.reset();
+    this.heading.reset();
+    this.peek.reset();
     const K = this.meta.act_hist;
     const H = this.meta.hidden;
     this.hist = new Float32Array(Math.max(1, 3 * K));
@@ -282,19 +286,29 @@ export class PolicyRunner {
 
     // Both movement heads use the same delayed visual history. Only switch
     // the forward/back decision, leaving the lateral head in control of spacing.
-    if (advance && this.mask[2] && this.cover.useAdvance(!!raw[4])) {
+    const pushing = advance && this.mask[2] && this.cover.useAdvance(!!raw[4]);
+    if (advance && pushing) {
       raw[2] = advance.indexOf(Math.max(...advance));
+    }
+
+    // Use applied turns for the history fed to the next decision.
+    if (this.mask[0]) {
+      const yaw = this.heading.step(YAW_TABLE[raw[0]], !!raw[4]);
+      raw[0] = YAW_TABLE.indexOf(yaw);
     }
 
     // Prefer the model's higher-scoring lateral direction if it gets stuck.
     // Record the actual movement below so the next inference sees what happened.
     if (raw[4] || !this.mask[2] || !this.mask[3]) {
       this.recovery.reset();
+      this.peek.reset();
     } else {
       const sideOffset = NVEC[0] + NVEC[1] + NVEC[2];
       const preferred = logits[sideOffset + 1] > logits[sideOffset + 2] ? 1 : 2;
       const move = this.recovery.step(delayed.periph, raw[2], raw[3], preferred);
-      if (move === "release") {
+      const strafe = move || pushing || raw[2] ? 0 : raw[3];
+      const pause = this.peek.shouldPause(delayed.periph, pW, strafe, YAW_TABLE[raw[0]], this.delaySteps);
+      if (move === "release" || pause) {
         raw[3] = 0;
       } else if (move) {
         raw[2] = move === "advance" ? 1 : 0;
