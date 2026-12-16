@@ -36,7 +36,7 @@ export async function loadGameAssets(
 
   if (!zipBuf) {
     signal?.throwIfAborted();
-    onProgress?.("Downloading aim_map assets...", 5);
+    onProgress?.("Downloading aim_map assets (first visit only)...", 5);
     const resp = await fetch(ASSETS_URL, { signal });
     if (!resp.ok) throw new Error(`Failed to fetch game assets (${resp.status})`);
     const total = Number(resp.headers.get("content-length") || 0);

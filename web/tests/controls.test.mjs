@@ -93,7 +93,8 @@ test("releasing the mouse pauses play until an explicit resume", async t => {
   await p.waitForFunction(() => window.__arena.hasBegun);
   await p.evaluate(() => document.exitPointerLock());
   await p.waitForFunction(() => window.__arena.isPaused);
-  assert.equal(await p.textContent("#click-title"), "Click to resume");
+  assert.ok(await p.isVisible("#click-overlay"));
+  assert.equal(await p.textContent("#click-title"), "Click to play");
   await p.click("#click-overlay");
   await p.waitForFunction(() => !window.__arena.isPaused && document.pointerLockElement);
   assert.equal(await starts(p), 1);
@@ -117,7 +118,8 @@ test("switching windows or pressing Escape pauses without auto-resuming on focus
     }, reason);
     assert.deepEqual(keyboard, [false, false], "Escape stays with the browser and out of the paused engine");
     assert.deepEqual(await p.evaluate(() => [window.__arena.isPaused, !!document.pointerLockElement]), [true, false]);
-    assert.equal(await p.textContent("#click-title"), "Click to resume");
+    assert.ok(await p.isVisible("#click-overlay"));
+    assert.equal(await p.textContent("#click-title"), "Click to play");
   }
   assert.equal(await starts(p), 1);
 });
@@ -153,6 +155,7 @@ test("the engine can capture the canvas between mouse-down and click", async t =
 test("Ctrl+W reaches the game and cancels the browser default only while protected", async t => {
   const p = await play(t, "normal");
   await p.waitForSelector("#click-overlay");
+  assert.equal(await p.textContent(".click-sub"), "WASD move · mouse aim · Esc to release");
   // Dispatch inside the page so this check never invokes a native tab shortcut.
   const sendW = ctrlKey => p.evaluate(ctrlKey => {
     const canvas = document.querySelector("#canvas");

@@ -92,7 +92,7 @@ function setControls(state: typeof controls) {
     pausePlay();
     document.exitPointerLock?.();
     if (!match.started) {
-      loadingText.textContent = state === "pending" ? "Requesting keyboard access…" : "Choose a keyboard option above";
+      loadingText.textContent = state === "pending" ? "Loading" : "Choose a keyboard option above";
     }
   } else if (!match.started) {
     match.started = true;
@@ -212,7 +212,6 @@ function suspendInput() {
 function pausePlay() {
   if (!match || !arena.hasBegun) return;
   arena.pause();
-  if (arena.isPaused) clickTitle.textContent = "Click to resume";
   updateClickOverlay();
 }
 

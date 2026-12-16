@@ -1,62 +1,17 @@
+/* Visible only if browser shortcut protection is unavailable. */
 #keyboard-warning {
   display: flex;
-  justify-content: center;
   align-items: center;
+  justify-content: center;
   flex-wrap: wrap;
   gap: 6px 14px;
   padding: 6px 12px;
-  font-size: .9rem;
-  text-align: center;
-  background: #261f16;
-  border-bottom: 1px solid rgb(255 210 119 / 35%);
+  background: var(--navy-deep);
   color: var(--gold);
 }
-kbd {
-  display: inline-block;
-  padding: 4px 7px;
-  border: 1px solid var(--steel-dim);
-  border-bottom-width: 2px;
-  border-radius: 4px;
-  background: #243143;
-  color: var(--white, #f4f8ff);
-  font: 600 1rem/1 var(--display, "Rajdhani", sans-serif);
-  letter-spacing: .03em;
-}
-#keyboard-warning button {
-  padding: 5px 11px;
-  border: 1px solid var(--steel-dim);
-  background: rgb(195 213 236 / 5%);
-  color: var(--white, #f4f8ff);
-  font: inherit;
-  cursor: pointer;
-}
-#keyboard-warning button:is(:hover, :focus-visible) { background: rgb(195 213 236 / 14%); }
-#keyboard-warning #retry-lock { color: var(--gold); border-color: rgb(255 210 119 / 65%); }
+#keyboard-warning kbd { font: inherit; }
 
+/* Reused engines still show the previous score until the next click. */
 .overlay-click.replay {
   background: linear-gradient(rgb(6 12 22 / 50%), rgb(6 12 22 / 77%)), url("/backdrop.webp") center / cover;
-  -webkit-backdrop-filter: none;
-  backdrop-filter: none;
-}
-
-.click-sub {
-  letter-spacing: normal;
-  text-transform: none;
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  gap: 12px clamp(12px, 3.4cqw, 36px);
-  font-size: clamp(.875rem, 2cqw, 1rem);
-}
-.click-sub span { display: flex; gap: 8px; align-items: center; white-space: nowrap; }
-.click-sub kbd { font-size: 1.05em; padding: 5px 8px; }
-
-@container (max-width: 620px) {
-  .click-sub { display: grid; grid-template-columns: auto auto; column-gap: 24px; }
-  .click-sub span { justify-content: start; }
-}
-@container (max-width: 365px) {
-  .click-sub { font-size: .8rem; column-gap: 14px; }
-  .click-sub span { gap: 5px; }
-  .click-sub kbd { padding: 4px; }
 }
