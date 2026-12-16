@@ -81,7 +81,7 @@ export class PolicyRunner {
   private foveaCtx!: CanvasRenderingContext2D;
 
   async load(onStatus?: (msg: string) => void): Promise<ModelMeta> {
-    onStatus?.("Finding your opponent…");
+    onStatus?.("Checking latest model version...");
     // `?model=NAME` loads models/NAME.meta.json instead of latest.json: a way to try an uploaded model on a preview
     // deployment before latest.json (shared with production) points at it.
     const pick = new URLSearchParams(location.search).get("model");
@@ -94,7 +94,7 @@ export class PolicyRunner {
     this.meta = (await metaResp.json()) as ModelMeta;
 
     const modelUrl = `${modelRoot}/${this.meta.file}`;
-    onStatus?.(`Loading the AI (${(this.meta.bytes / 1048576).toFixed(1)} MB)…`);
+    onStatus?.(`Downloading ${this.meta.version} (${(this.meta.bytes / 1048576).toFixed(1)} MB)...`);
     const modelBytes = await this.fetchCachedModel(modelUrl, this.meta.sha256);
 
     this.periphCanvas.width = this.meta.hw[1];
@@ -111,9 +111,9 @@ export class PolicyRunner {
     ort.env.wasm.wasmPaths = "/api/r2/ort/1.31.1/";
     ort.env.wasm.numThreads = Math.min(4, navigator.hardwareConcurrency || 2);
 
+    onStatus?.("Initializing WebGPU inference session...");
     try {
       if ("gpu" in navigator) {
-        onStatus?.("Starting the AI on your GPU…");
         this.session = await ort.InferenceSession.create(modelBytes, {
           executionProviders: ["webgpu"],
           graphOptimizationLevel: "all",
@@ -123,7 +123,7 @@ export class PolicyRunner {
         throw new Error("WebGPU unavailable");
       }
     } catch {
-      onStatus?.("Starting the AI on your CPU…");
+      onStatus?.("WebGPU unavailable, using WASM SIMD inference...");
       this.session = await ort.InferenceSession.create(modelBytes, {
         executionProviders: ["wasm"],
         graphOptimizationLevel: "all",
