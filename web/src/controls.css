@@ -1,0 +1,17 @@
+/* Visible only if browser shortcut protection is unavailable. */
+#keyboard-warning {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  padding: 6px 12px;
+  background: var(--navy-deep);
+  color: var(--gold);
+}
+#keyboard-warning kbd { font: inherit; }
+
+/* Reused engines still show the previous score until the next click. */
+.overlay-click.replay {
+  background: linear-gradient(rgb(6 12 22 / 50%), rgb(6 12 22 / 77%)), url("/backdrop.webp") center / cover;
+}

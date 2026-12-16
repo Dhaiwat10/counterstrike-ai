@@ -2,6 +2,7 @@ import "@fontsource/rajdhani/latin-400.css";
 import "@fontsource/rajdhani/latin-500.css";
 import "@fontsource/rajdhani/latin-600.css";
 import "./style.css";
+import "./controls.css";
 import { loadGameAssets } from "./assets/assetLoader";
 import { PolicyRunner } from "./bot/policyRunner";
 import { ArenaController, type MatchState } from "./engine/arenaController";
@@ -20,12 +21,15 @@ const hudHumanScore = $("hud-human-score");
 const hudAiScore = $("hud-ai-score");
 const pips = $("pips");
 const leaveBtn = $<HTMLButtonElement>("leave-btn");
+const keyboardWarning = $("keyboard-warning");
+const retryLock = $<HTMLButtonElement>("retry-lock");
 const hostCanvas = $<HTMLCanvasElement>("canvas");
 const botFrame = $<HTMLIFrameElement>("bot-frame");
 const loadingOverlay = $("loading-overlay");
 const loadingText = $("loading-text");
 const progressFill = $("progress-fill");
 const clickOverlay = $<HTMLButtonElement>("click-overlay");
+const clickTitle = $("click-title");
 const resultOverlay = $("result-overlay");
 const resultTitle = $("result-title");
 const resultScore = $("result-score");
@@ -58,6 +62,128 @@ function updatePlayButton() {
   playBtn.textContent = modelReady ? "Play" : "Loading";
 }
 
+// ---------- fullscreen controls ----------
+
+// Lock the physical keys so Chrome delivers their Ctrl combinations to the engine.
+// Esc stays available to the browser.
+const gameKeys = ["KeyW", "KeyA", "KeyS", "KeyD", "KeyR"];
+const keyboard = (navigator as Navigator & {
+  keyboard?: { lock(keys: string[]): Promise<void>; unlock(): void };
+}).keyboard;
+const continueUnlocked = $<HTMLButtonElement>("continue-unlocked");
+type MatchSession = { controller: AbortController; started: boolean };
+let match: MatchSession | null = null;
+let mouseRequest: MatchSession | null = null;
+let lockRequest = 0;
+let lockPermission: PermissionStatus | undefined;
+let controls: "pending" | "blocked" | "locked" | "unprotected" = "blocked";
+
+function canPlay() {
+  return !!match && (controls === "locked" || controls === "unprotected");
+}
+
+function setControls(state: typeof controls) {
+  controls = state;
+  keyboardWarning.hidden = state === "locked" || state === "pending";
+  continueUnlocked.hidden = state !== "blocked";
+  if (!match) return;
+  if (!canPlay()) {
+    mouseRequest = null;
+    pausePlay();
+    document.exitPointerLock?.();
+    if (!match.started) {
+      loadingText.textContent = state === "pending" ? "Loading" : "Choose a keyboard option above";
+    }
+  } else if (!match.started) {
+    match.started = true;
+    void loadMatch(match);
+  }
+  updateClickOverlay();
+}
+
+function unlockControls() {
+  ++lockRequest;
+  if (lockPermission) lockPermission.onchange = null;
+  lockPermission = undefined;
+  keyboard?.unlock?.();
+}
+
+async function lockControls() {
+  if (!match) return;
+  unlockControls();
+  const request = lockRequest;
+  if (!keyboard?.lock || !document.fullscreenEnabled) {
+    retryLock.hidden = true;
+    setControls("blocked");
+    return;
+  }
+  retryLock.hidden = false;
+  setControls("pending");
+  try {
+    // Fullscreen must start directly from the user's click.
+    if (document.fullscreenElement !== game) await game.requestFullscreen();
+    if (request !== lockRequest || document.fullscreenElement !== game) return;
+    await keyboard.lock(gameKeys);
+    // Chromium can resolve lock() even when permission was denied.
+    const permission = await navigator.permissions.query({ name: "keyboard-lock" as PermissionName });
+    if (request !== lockRequest) return;
+    lockPermission = permission;
+    const check = () => {
+      if (request !== lockRequest) return;
+      if (permission.state === "granted" && document.fullscreenElement === game) {
+        setControls("locked");
+      } else {
+        if (permission.state === "denied" || controls === "locked") unlockControls();
+        setControls("blocked");
+      }
+    };
+    permission.onchange = check;
+    check();
+  } catch {
+    if (request !== lockRequest) return;
+    unlockControls();
+    setControls("blocked");
+  }
+}
+
+function exitGameFullscreen() {
+  if (document.fullscreenElement === game) document.exitFullscreen().catch(() => {});
+}
+
+function releaseControls() {
+  mouseRequest = null;
+  match?.controller.abort();
+  match = null;
+  unlockControls();
+  keyboardWarning.hidden = true;
+  document.exitPointerLock?.();
+  exitGameFullscreen();
+}
+
+document.addEventListener("fullscreenchange", () => {
+  // A fullscreen request can finish after Leave or a startup error.
+  if (!match) return exitGameFullscreen();
+  if (document.fullscreenElement !== game) {
+    unlockControls();
+    setControls("blocked");
+  }
+});
+retryLock.addEventListener("click", lockControls);
+continueUnlocked.addEventListener("click", () => {
+  unlockControls();
+  setControls("unprotected");
+});
+window.addEventListener("keydown", (event) => {
+  if (event.code === "Escape" && arena.hasBegun) {
+    // Don't queue Escape in the frozen engine. It would release the mouse
+    // again on the first frame after resume. Keep the browser's default.
+    event.stopImmediatePropagation();
+    suspendInput();
+    return;
+  }
+  if (canPlay() && controls === "locked" && event.ctrlKey && gameKeys.includes(event.code)) event.preventDefault();
+}, true);
+
 // ---------- match ----------
 
 function renderPips(el: HTMLElement, s: MatchState) {
@@ -72,7 +198,21 @@ function renderPips(el: HTMLElement, s: MatchState) {
 
 function updateClickOverlay() {
   const playing = arena.state.phase === "playing";
-  clickOverlay.hidden = !playing || document.pointerLockElement === hostCanvas;
+  clickOverlay.classList.toggle("replay", playing && arena.waitingForRestart);
+  clickOverlay.hidden = !playing || !canPlay() || (arena.hasBegun && !arena.isPaused && document.pointerLockElement === hostCanvas);
+}
+
+function suspendInput() {
+  if (!match) return;
+  mouseRequest = null;
+  pausePlay();
+  document.exitPointerLock?.();
+}
+
+function pausePlay() {
+  if (!match || !arena.hasBegun) return;
+  arena.pause();
+  updateClickOverlay();
 }
 
 function onState(s: MatchState) {
@@ -88,19 +228,25 @@ function onState(s: MatchState) {
 const sharePath = (s: MatchState) => `/s/${s.rounds.join("")}`;
 
 function onMatchEnd(s: MatchState) {
-  document.exitPointerLock?.();
+  releaseControls();
   const won = s.humanWins > s.aiWins;
   resultTitle.textContent = won ? "You win" : "AI wins";
   resultTitle.className = `result-title ${won ? "won" : "lost"}`;
   resultScore.textContent = `${s.humanWins} – ${s.aiWins}`;
   renderPips(resultPips, s);
   lastResult = s;
-  // the card a shared link will show, drawn by the server from the same rounds
+  // Local Vite has no Pages Functions. Keep the score and replay buttons usable
+  // even if the deployed image service is slow or unavailable.
+  sharePreview.hidden = true;
   sharePreview.classList.remove("ready");
-  sharePreview.onload = () => sharePreview.classList.add("ready");
-  sharePreview.src = `${sharePath(s)}.png`;
   resultOverlay.hidden = false;
-  againBtn.focus();
+  againBtn.focus({ preventScroll: true });
+  if (import.meta.env.DEV) return;
+  sharePreview.onload = () => {
+    sharePreview.hidden = false;
+    sharePreview.classList.add("ready");
+  };
+  sharePreview.src = `${sharePath(s)}.png`;
   // every finished match is recorded, without a name
   fetch("/api/matches", {
     method: "POST",
@@ -126,11 +272,15 @@ function shareScore() {
   const text = won
     ? `I beat an AI model ${s.humanWins}-${s.aiWins} at Counter Strike!`
     : `Lost to an AI model ${s.humanWins}-${s.aiWins} at Counter Strike :(`;
-  const url = `${location.origin}${sharePath(s)}`;
+  const origin = import.meta.env.DEV ? "https://cs.dhaiwat.com" : location.origin;
+  const url = `${origin}${sharePath(s)}`;
   window.open(`https://twitter.com/intent/tweet?text=${encodeURIComponent(text)}&url=${encodeURIComponent(url)}`, "_blank", "noopener");
 }
 
-async function startMatch() {
+function startMatch() {
+  if (match) return;
+  match = { controller: new AbortController(), started: false };
+  clickTitle.textContent = "Click to play";
   lastResult = null;
   resultOverlay.hidden = true;
   errorOverlay.hidden = true;
@@ -142,16 +292,31 @@ async function startMatch() {
   loadingText.textContent = "Loading";
   progressFill.style.width = "0%";
   loadingOverlay.hidden = false;
+  void lockControls();
+}
+
+async function loadMatch(session: MatchSession) {
+  const { signal } = session.controller;
   try {
     const files = await loadGameAssets((msg, pct) => {
+      if (signal.aborted) return;
       loadingText.textContent = msg;
       if (pct != null) progressFill.style.width = `${Math.round(pct * 0.8)}%`;
-    });
+    }, signal);
+    if (signal.aborted) return;
+    if (!canPlay()) {
+      session.started = false;
+      setControls(controls);
+      return;
+    }
     progressFill.style.width = "85%";
     await arena.startMatch(files, TOTAL_ROUNDS);
+    if (signal.aborted) return;
     progressFill.style.width = "100%";
-    hostCanvas.focus();
+    if (canPlay()) hostCanvas.focus();
   } catch (err) {
+    if (signal.aborted) return;
+    releaseControls();
     arena.stop();
     loadingOverlay.hidden = true;
     clickOverlay.hidden = true;
@@ -160,18 +325,44 @@ async function startMatch() {
   }
 }
 
-function grabMouse() {
-  if (arena.state.phase !== "playing") return;
-  arena.begin(); // round 1 starts on the first click
+function mouseDenied() {
+  if (!mouseRequest) return;
+  mouseRequest = null;
+  clickTitle.textContent = "Allow mouse access and click to retry";
+}
+
+async function grabMouse() {
+  if (!canPlay() || arena.state.phase !== "playing" || mouseRequest) return;
+  // Xash can acquire the mouse on mousedown, before the overlay's click arrives.
+  if (document.pointerLockElement === hostCanvas) {
+    if (!arena.hasBegun || arena.isPaused) {
+      clickTitle.textContent = "Click to play";
+      arena.begin();
+      updateClickOverlay();
+    }
+    return;
+  }
+  const session = match;
+  mouseRequest = session;
   hostCanvas.focus();
-  if (document.pointerLockElement !== hostCanvas) {
-    Promise.resolve(hostCanvas.requestPointerLock?.()).catch(() => {});
+  try {
+    // Both legacy and promise-based browsers signal success via pointerlockchange.
+    await hostCanvas.requestPointerLock();
+  } catch {
+    if (mouseRequest === session) mouseDenied();
   }
 }
 
 function leaveToLobby() {
-  document.exitPointerLock?.();
+  // Xash cannot restart a partially initialized engine in the same document.
+  // Only reset the page during engine boot, never for a pending asset download.
+  const booting = arena.state.phase === "loading";
+  releaseControls();
   arena.stop();
+  if (booting) {
+    location.reload();
+    return;
+  }
   arena.state = { ...arena.state, phase: "idle" };
   resultOverlay.hidden = true;
   errorOverlay.hidden = true;
@@ -187,9 +378,26 @@ playBtn.addEventListener("click", () => {
 });
 clickOverlay.addEventListener("click", grabMouse);
 hostCanvas.addEventListener("mousedown", grabMouse);
+document.addEventListener("pointerlockerror", mouseDenied);
+window.addEventListener("blur", () => {
+  // Switching windows can leave the game visible. Ignore browser permission prompts.
+  if (arena.hasBegun && !arena.isPaused) suspendInput();
+});
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) suspendInput();
+});
 document.addEventListener("pointerlockchange", () => {
-  // the engine can take the mouse by itself right after a click on the page (Play again): that counts as clicking in
-  if (document.pointerLockElement === hostCanvas) arena.begin();
+  if (document.pointerLockElement === hostCanvas) {
+    if (mouseRequest && mouseRequest === match && canPlay() && arena.state.phase === "playing") {
+      mouseRequest = null;
+      clickTitle.textContent = "Click to play";
+      arena.begin();
+    } else if (!canPlay() || !arena.hasBegun || arena.isPaused) {
+      document.exitPointerLock();
+    }
+  } else {
+    pausePlay();
+  }
   updateClickOverlay();
 });
 

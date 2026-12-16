@@ -43,6 +43,11 @@
           <button id="leave-btn" class="btn-ghost" type="button">Leave</button>
         </div>
       </header>
+      <div id="keyboard-warning" role="alert" hidden>
+        <span><kbd>Ctrl</kbd> + <kbd>W</kbd> may close this tab.</span>
+        <button id="retry-lock" class="btn-ghost" type="button">Retry keyboard lock</button>
+        <button id="continue-unlocked" class="btn-ghost" type="button">Play without keyboard lock</button>
+      </div>
 
       <div class="stage-wrap">
         <div class="stage" id="stage">
@@ -57,7 +62,7 @@
           </div>
 
           <button id="click-overlay" class="overlay overlay-click" type="button" hidden>
-            <span class="click-title">Click to play</span>
+            <span id="click-title" class="click-title" role="status">Click to play</span>
             <span class="click-sub">WASD move · mouse aim · Esc to release</span>
           </button>
 
