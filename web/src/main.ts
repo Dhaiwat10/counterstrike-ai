@@ -15,12 +15,10 @@ const game = $("game");
 const sharePreview = $<HTMLImageElement>("share-preview");
 const playBtn = $<HTMLButtonElement>("play-btn");
 const lobbyStatus = $("lobby-status");
-const modelInfo = $("model-info");
 
 const hudHumanScore = $("hud-human-score");
 const hudAiScore = $("hud-ai-score");
 const pips = $("pips");
-const roundStatus = $("round-status");
 const leaveBtn = $<HTMLButtonElement>("leave-btn");
 const hostCanvas = $<HTMLCanvasElement>("canvas");
 const botFrame = $<HTMLIFrameElement>("bot-frame");
@@ -86,10 +84,6 @@ function onState(s: MatchState) {
     hudAiScore.textContent = String(s.aiWins);
     renderPips(pips, s);
   }
-  const status = s.phase === "finished" ? "Match complete"
-    : s.phase !== "playing" ? `${s.totalRounds} rounds`
-    : /^Round \d+$/.test(s.statusText) ? `${s.statusText} / ${s.totalRounds}` : s.statusText;
-  if (roundStatus.textContent !== status) roundStatus.textContent = status;
   if (s.phase === "loading") loadingText.textContent = s.statusText;
   loadingOverlay.hidden = s.phase !== "loading";
   updateClickOverlay();
@@ -151,7 +145,6 @@ async function startMatch() {
   hudHumanScore.textContent = "0";
   hudAiScore.textContent = "0";
   displayedRounds = undefined;
-  roundStatus.textContent = `${TOTAL_ROUNDS} rounds`;
   renderPips(pips, { totalRounds: TOTAL_ROUNDS, rounds: [] });
   loadingText.textContent = "Loading";
   progressFill.style.width = "0%";
@@ -224,21 +217,16 @@ if (window.matchMedia("(pointer: coarse)").matches && !window.matchMedia("(any-p
     // a few tries: right after a new version of the site goes out, its files can be missing for a short while
     for (let attempt = 1; ; attempt++) {
       try {
-        const meta = await policy.load(message => { modelInfo.textContent = message; });
-        modelInfo.textContent = meta.delay_ms > 0
-          ? `Dhaiwat’s AI sees its own screen with a ${meta.delay_ms} ms delay.`
-          : "Dhaiwat’s AI plays from its own screen.";
+        await policy.load(() => {});
         break;
       } catch (err) {
         if (attempt >= 5) throw err;
-        modelInfo.textContent = `Retrying model download (attempt ${attempt + 1} of 5)…`;
         await new Promise((r) => setTimeout(r, 3000));
       }
     }
     modelReady = true;
     updatePlayButton();
   } catch (err) {
-    modelInfo.textContent = "Your opponent couldn’t load.";
     lobbyStatus.classList.add("is-error");
     lobbyStatus.textContent = `Could not load the AI: ${err instanceof Error ? err.message : String(err)}`;
     playBtn.textContent = "Unavailable";

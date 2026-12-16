@@ -260,7 +260,6 @@ export class ArenaController {
       } else if (line.includes("[ARENA_ROUND] CT_WIN")) {
         this.recordRoundWin("CT");
       } else if (line.includes("[ARENA_ROUND] DRAW")) {
-        this.emit({ statusText: "Draw · Replay" });
         this.botRoundActive = false;
         if (this.spawnActivateTimer !== null) {
           clearTimeout(this.spawnActivateTimer);
