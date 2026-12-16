@@ -35,19 +35,23 @@ function meanDifference(a: Uint8Array, b: Uint8Array): number {
 }
 
 // At 25 Hz, look for two seconds of oscillation on either axis against the same view.
-// Use only the policy's delayed pixels and actions. A deliberate stop is not a stall.
+// Use only the policy's delayed pixels and actions.
 export class MovementRecovery {
   private previous?: Uint8Array;
+  private idle?: { view: Uint8Array; since: number; samples: number; sidesteps: number };
+  private lastStep = -Infinity;
   private steps = 0;
   private directions: { forward: number; side: number; now: number }[] = [];
   private comparisons: number[] = [];
   private sideways = 0;
   private remaining = 0;
   private neutral = 0;
-  private phase: "side" | "advance" | "release" = "side";
+  private phase: "side" | "follow" | "advance" | "release" = "side";
 
   reset() {
     this.clearWindow();
+    this.idle = undefined;
+    this.lastStep = -Infinity;
     this.sideways = this.remaining = this.neutral = 0;
   }
 
@@ -59,6 +63,11 @@ export class MovementRecovery {
 
   // Zero leaves both axes alone. "release" only releases a premature opposite sidestep.
   step(view: Uint8Array, forward: number, side: number, preferredSide: number): number | "advance" | "release" {
+    // A pause invalidates both the evidence and any pending movement.
+    const now = performance.now();
+    if (now - this.lastStep > 250) this.reset();
+    this.lastStep = now;
+    if (forward || side) this.idle = undefined;
     if (this.remaining > 0) {
       // Alternating directions often includes a brief neutral input. Tolerate
       // up to 80 ms at 25 Hz. Policy reset (including firing) still cancels at once.
@@ -69,6 +78,10 @@ export class MovementRecovery {
         return 0;
       }
       this.remaining--;
+      if (this.phase === "follow") {
+        if (side === this.sideways) return side;
+        this.phase = "release";
+      }
       if (this.phase === "release") return side === 3 - this.sideways ? "release" : 0;
       if (this.phase === "advance") {
         if (!this.remaining) {
@@ -80,16 +93,39 @@ export class MovementRecovery {
       // Recheck after 12 lateral decisions. Allow a full second for a slow start.
       if (this.remaining === 13 || !this.remaining) {
         if (this.previous && meanDifference(view, this.previous) >= 14) {
-          this.phase = "advance";
-          this.remaining = 8;
+          // If the policy now wants the same sidestep, keep it lateral while
+          // it agrees. Forcing forward here often leads to an immediate retreat.
+          const follow = side === this.sideways;
+          this.phase = follow ? "follow" : "advance";
+          this.remaining = follow ? 12 : 8;
         }
-        if (this.phase === "advance" || !this.remaining) this.previous = undefined;
+        if (this.phase !== "side" || !this.remaining) this.previous = undefined;
       }
       return this.sideways;
     }
 
-    // A two-second window slides every 400 ms so a stall spanning two windows is caught.
-    const now = performance.now();
+    // Holding an angle and scanning are normal. Only break a prolonged
+    // motionless stare, once per uninterrupted run of neutral decisions.
+    if (!forward && !side) {
+      const idle = this.idle ??= { view, since: now, samples: 0, sidesteps: 0 };
+      if (idle.sidesteps) {
+        if (idle.sidesteps >= 10) return 0;
+        idle.sidesteps++;
+        return this.sideways;
+      }
+      if (++idle.samples % 10 === 0) {
+        if (meanDifference(view, idle.view) >= 6) {
+          this.idle = undefined;
+        } else if (idle.samples >= 120 && now - idle.since >= 6000) {
+          this.clearWindow();
+          this.sideways = preferredSide;
+          idle.sidesteps = 1;
+          return this.sideways;
+        }
+      }
+    }
+
+    // Slide by ten decisions. Keep the fitted 50 samples even at a steady 15 Hz.
     this.directions.push({ forward, side, now });
     if (this.directions.length > 50) this.directions.shift();
     if (this.steps++ % 10 !== 0) return 0;
@@ -98,7 +134,7 @@ export class MovementRecovery {
     if (this.comparisons.length > 5) this.comparisons.shift();
     this.previous = view;
     if (this.comparisons.length < 5 || (!forward && !side)) return 0;
-    if (now - this.directions[0].now > 2600) return 0;
+    if (now - this.directions[0].now > 3500) return 0;
     const similar = this.comparisons.filter(d => d < 14).length;
     // Count diagonals only on the lateral axis. Forward/back wins ties.
     const longitudinal: number[] = [], lateral: number[] = [];
