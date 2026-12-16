@@ -85,12 +85,15 @@ export class PolicyRunner {
     // `?model=NAME` loads models/NAME.meta.json instead of latest.json: a way to try an uploaded model on a preview
     // deployment before latest.json (shared with production) points at it.
     const pick = new URLSearchParams(location.search).get("model");
+    // Local fine-tunes stay out of production builds. Explicit ?model= previews still use R2.
+    const local = import.meta.env.DEV && import.meta.env.VITE_LOCAL_MODEL === "1" && !pick;
+    const modelRoot = local ? "/local-model" : "/api/r2/models";
     const metaKey = pick && /^[\w.-]+$/.test(pick) ? `${pick}.meta.json` : "latest.json";
-    const metaResp = await fetch(`/api/r2/models/${metaKey}`, { cache: "no-store" });
+    const metaResp = await fetch(`${modelRoot}/${metaKey}`, { cache: "no-store" });
     if (!metaResp.ok) throw new Error(`Failed to fetch ${metaKey} (${metaResp.status})`);
     this.meta = (await metaResp.json()) as ModelMeta;
 
-    const modelUrl = `/api/r2/models/${this.meta.file}`;
+    const modelUrl = `${modelRoot}/${this.meta.file}`;
     onStatus?.(`Downloading ${this.meta.version} (${(this.meta.bytes / 1048576).toFixed(1)} MB)...`);
     const modelBytes = await this.fetchCachedModel(modelUrl, this.meta.sha256);
 
@@ -133,18 +136,23 @@ export class PolicyRunner {
   }
 
   private async fetchCachedModel(url: string, sha: string): Promise<ArrayBuffer> {
-    if ("caches" in window) {
-      const cache = await caches.open("cs16-ai-models-v1");
-      const key = `${url}?sha=${sha}`;
-      const hit = await cache.match(key);
-      if (hit) return hit.arrayBuffer();
-      const resp = await fetch(url);
-      if (!resp.ok) throw new Error(`Model download failed (${resp.status})`);
-      await cache.put(key, resp.clone());
-      return resp.arrayBuffer();
+    const key = `${url}?sha=${sha}`;
+    let cache: Cache | undefined;
+    try {
+      cache = await window.caches?.open("cs16-ai-models-v1");
+      const hit = await cache?.match(key);
+      if (hit) return await hit.arrayBuffer();
+    } catch {
+      // Blocked storage or an unreadable entry should behave like a miss.
+      cache = undefined;
     }
     const resp = await fetch(url);
     if (!resp.ok) throw new Error(`Model download failed (${resp.status})`);
+    try {
+      await cache?.put(key, resp.clone());
+    } catch {
+      // Quota and storage permissions are independent of the download.
+    }
     return resp.arrayBuffer();
   }
 

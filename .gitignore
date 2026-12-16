@@ -27,6 +27,8 @@ results/**/*.mp4
 .wrangler/
 web/node_modules/
 web/dist/
+web/local-model/
+web/.env.development.local
 web/public/engine/
 
 # Linux port (scripts/linux/): built game dir + Valve content, smoke frames, local parity captures
