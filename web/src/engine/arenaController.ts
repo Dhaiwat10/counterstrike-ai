@@ -193,6 +193,7 @@ export class ArenaController {
       // Replays wait for the same click as the first match. begin() wakes both engines.
       this.setEnginesPaused(true);
       this.policy.reset();
+      this.needsRestart = true; // the canvas still shows the previous match
       this.emit({
         phase: "playing",
         humanWins: 0,
@@ -202,7 +203,6 @@ export class ArenaController {
         statusText: "Round 1",
       });
       this.startBotLoop();
-      this.needsRestart = true; // the last match left both players wherever they were
       return;
     }
     if (this.hostXash || this.botXash) throw new Error("the game did not start cleanly; reload the page");
@@ -422,6 +422,10 @@ export class ArenaController {
 
   get hasBegun() {
     return this.begun;
+  }
+
+  get waitingForRestart() {
+    return this.needsRestart;
   }
 
   get isPaused() {

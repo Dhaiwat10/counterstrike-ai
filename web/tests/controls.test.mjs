@@ -22,7 +22,7 @@ after(async () => {
 });
 
 const modules = {
-  "/src/bot/policyRunner.ts": "export class PolicyRunner { async load() {} }",
+  "/src/bot/policyRunner.ts": "export class PolicyRunner { async load() { return { delay_ms: 240 }; } }",
   "/src/assets/assetLoader.ts": `
     export async function loadGameAssets(progress, signal) {
       window.signal = signal;
@@ -37,6 +37,7 @@ const modules = {
       constructor(policy, canvas, frame, change, end) { this.change = change; this.end = end; }
       async startMatch() {
         this.starts++;
+        this.waitingForRestart = this.starts > 1;
         this.state.phase = window.mode === "delayEngine" ? "loading" : "playing";
         this.change(this.state);
         if (this.state.phase === "loading") {
@@ -45,7 +46,7 @@ const modules = {
           this.change(this.state);
         }
       }
-      begin() { this.hasBegun = true; this.isPaused = false; }
+      begin() { this.hasBegun = true; this.waitingForRestart = this.isPaused = false; }
       pause() { this.isPaused = true; }
       stop() { this.hasBegun = this.isPaused = false; }
       finish() { this.state.phase = "finished"; this.change(this.state); this.end(this.state); }
@@ -98,6 +99,29 @@ test("releasing the mouse pauses play until an explicit resume", async t => {
   assert.equal(await starts(p), 1);
 });
 
+test("switching windows or pressing Escape pauses without auto-resuming on focus", async t => {
+  const p = await play(t, "normal");
+  for (const reason of ["blur", "Escape"]) {
+    await p.click("#click-overlay");
+    await p.waitForFunction(() => window.__arena.hasBegun && !window.__arena.isPaused);
+    const keyboard = await p.evaluate(reason => {
+      let delivered = false;
+      const listen = () => { delivered = true; };
+      window.addEventListener("keydown", listen, true);
+      const escape = new KeyboardEvent("keydown", { code: "Escape", bubbles: true, cancelable: true });
+      if (reason === "blur") window.dispatchEvent(new Event("blur"));
+      else document.querySelector("#canvas").dispatchEvent(escape);
+      window.dispatchEvent(new Event("focus"));
+      window.removeEventListener("keydown", listen, true);
+      return [delivered, escape.defaultPrevented];
+    }, reason);
+    assert.deepEqual(keyboard, [false, false], "Escape stays with the browser and out of the paused engine");
+    assert.deepEqual(await p.evaluate(() => [window.__arena.isPaused, !!document.pointerLockElement]), [true, false]);
+    assert.equal(await p.textContent("#click-title"), "Click to resume");
+  }
+  assert.equal(await starts(p), 1);
+});
+
 test("a denied mouse request keeps round one frozen until a successful retry", async t => {
   const p = await play(t, "normal");
   await p.waitForSelector("#click-overlay");
@@ -126,6 +150,31 @@ test("the engine can capture the canvas between mouse-down and click", async t =
   assert.equal(await p.isVisible("#click-overlay"), false);
 });
 
+test("Ctrl+W reaches the game and cancels the browser default only while protected", async t => {
+  const p = await play(t, "normal");
+  await p.waitForSelector("#click-overlay");
+  // Dispatch inside the page so this check never invokes a native tab shortcut.
+  const sendW = ctrlKey => p.evaluate(ctrlKey => {
+    const canvas = document.querySelector("#canvas");
+    let received = false;
+    canvas.addEventListener("keydown", () => { received = true; }, { once: true });
+    const event = new KeyboardEvent("keydown", {
+      key: "w", code: "KeyW", ctrlKey, bubbles: true, cancelable: true,
+    });
+    canvas.dispatchEvent(event);
+    return { received, prevented: event.defaultPrevented };
+  }, ctrlKey);
+
+  assert.deepEqual(await sendW(true), { received: true, prevented: true });
+  assert.deepEqual(await sendW(false), { received: true, prevented: false });
+  await p.evaluate(() => document.exitFullscreen());
+  await p.waitForSelector("#continue-unlocked");
+  assert.deepEqual(await sendW(true), { received: true, prevented: false });
+  await p.click("#continue-unlocked");
+  await p.waitForSelector("#click-overlay");
+  assert.deepEqual(await sendW(true), { received: true, prevented: false });
+});
+
 test("wait for keyboard lock, release on exit, retry, finish, replay and leave", async t => {
   const p = await play(t, "delayLock");
   await p.waitForFunction(() => !!window.finishLock);
@@ -144,6 +193,12 @@ test("wait for keyboard lock, release on exit, retry, finish, replay and leave",
   await p.click("#again-btn");
   await p.waitForSelector("#click-overlay");
   assert.equal(await starts(p), 2);
+  assert.match(await p.locator("#click-overlay").evaluate(el => getComputedStyle(el).backgroundImage), /backdrop/);
+  await p.click("#click-overlay");
+  await p.waitForFunction(() => window.__arena.hasBegun);
+  await p.evaluate(() => document.exitPointerLock());
+  await p.waitForSelector("#click-overlay");
+  assert.doesNotMatch(await p.locator("#click-overlay").evaluate(el => getComputedStyle(el).backgroundImage), /backdrop/);
   await p.click("#leave-btn");
   await p.waitForFunction(() => !document.fullscreenElement);
   assert.ok(await p.isVisible("#lobby"));

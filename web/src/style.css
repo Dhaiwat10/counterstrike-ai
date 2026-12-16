@@ -184,40 +184,6 @@ h1 {
 .lobby-status:empty { display: none; }
 .lobby-status.is-error { color: #f0a08f; }
 
-#keyboard-warning {
-  display: flex;
-  justify-content: center;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px 14px;
-  padding: 6px 12px;
-  font-size: 0.92rem;
-  font-weight: 500;
-  text-align: center;
-  background: var(--navy-deep);
-  color: var(--gold);
-}
-kbd {
-  padding: 1px 6px;
-  border: 1px solid var(--steel-dim);
-  border-radius: 3px;
-  background: var(--band);
-  color: #eef3fb;
-  font: inherit;
-  font-weight: 600;
-}
-#keyboard-warning button {
-  padding: 3px 12px;
-  background: rgba(201, 216, 238, 0.07);
-  border: 1px solid var(--steel-dim);
-  border-radius: 3px;
-  color: var(--steel);
-  font: inherit;
-  cursor: pointer;
-}
-#keyboard-warning #retry-lock { color: var(--gold); border-color: var(--gold-dim); }
-#keyboard-warning button:is(:hover, :focus-visible) { background: rgba(201, 216, 238, 0.16); }
-
 /* ---------- match ---------- */
 
 .game {
@@ -333,37 +299,23 @@ kbd {
   border: 0;
   width: 100%;
   flex-direction: column;
-  gap: 18px;
-  background: linear-gradient(transparent, rgba(6, 10, 20, 0.82) 42% 58%, transparent), rgba(8, 13, 25, 0.24);
+  gap: 10px;
+  background: rgba(8, 13, 25, 0.5);
   -webkit-backdrop-filter: blur(3px);
   backdrop-filter: blur(3px);
   cursor: pointer;
   z-index: 5;
 }
 .click-title {
-  max-width: 24em;
-  text-wrap: balance;
-  font-weight: 600;
-  font-size: 1.7rem;
-  letter-spacing: 0.2em;
-  padding-left: 0.2em;
+  font-weight: 400;
+  font-size: 1.5rem;
+  letter-spacing: 0.3em;
+  padding-left: 0.3em;
   text-transform: uppercase;
   color: var(--gold);
   text-shadow: 0 0 18px rgba(236, 213, 131, 0.35);
 }
-.overlay-click:focus-visible { outline: 2px solid var(--gold); outline-offset: -3px; }
-.click-sub {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  gap: 12px 24px;
-  font-size: 0.96rem;
-  font-weight: 500;
-  letter-spacing: 0.04em;
-  color: var(--steel);
-}
-.click-sub span { white-space: nowrap; }
-.click-sub kbd { margin-right: 3px; }
+.click-sub { font-size: 0.78rem; letter-spacing: 0.16em; text-transform: uppercase; color: var(--steel); }
 
 .result-title {
   margin-top: 0;

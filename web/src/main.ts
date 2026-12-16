@@ -2,6 +2,7 @@ import "@fontsource/rajdhani/latin-400.css";
 import "@fontsource/rajdhani/latin-500.css";
 import "@fontsource/rajdhani/latin-600.css";
 import "./style.css";
+import "./controls.css";
 import { loadGameAssets } from "./assets/assetLoader";
 import { PolicyRunner } from "./bot/policyRunner";
 import { ArenaController, type MatchState } from "./engine/arenaController";
@@ -173,6 +174,13 @@ continueUnlocked.addEventListener("click", () => {
   setControls("unprotected");
 });
 window.addEventListener("keydown", (event) => {
+  if (event.code === "Escape" && arena.hasBegun) {
+    // Don't queue Escape in the frozen engine. It would release the mouse
+    // again on the first frame after resume. Keep the browser's default.
+    event.stopImmediatePropagation();
+    suspendInput();
+    return;
+  }
   if (canPlay() && controls === "locked" && event.ctrlKey && gameKeys.includes(event.code)) event.preventDefault();
 }, true);
 
@@ -190,7 +198,15 @@ function renderPips(el: HTMLElement, s: MatchState) {
 
 function updateClickOverlay() {
   const playing = arena.state.phase === "playing";
+  clickOverlay.classList.toggle("replay", playing && arena.waitingForRestart);
   clickOverlay.hidden = !playing || !canPlay() || (arena.hasBegun && !arena.isPaused && document.pointerLockElement === hostCanvas);
+}
+
+function suspendInput() {
+  if (!match) return;
+  mouseRequest = null;
+  pausePlay();
+  document.exitPointerLock?.();
 }
 
 function pausePlay() {
@@ -364,11 +380,12 @@ playBtn.addEventListener("click", () => {
 clickOverlay.addEventListener("click", grabMouse);
 hostCanvas.addEventListener("mousedown", grabMouse);
 document.addEventListener("pointerlockerror", mouseDenied);
+window.addEventListener("blur", () => {
+  // Switching windows can leave the game visible. Ignore browser permission prompts.
+  if (arena.hasBegun && !arena.isPaused) suspendInput();
+});
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden || !match) return;
-  mouseRequest = null;
-  pausePlay();
-  document.exitPointerLock?.();
+  if (document.hidden) suspendInput();
 });
 document.addEventListener("pointerlockchange", () => {
   if (document.pointerLockElement === hostCanvas) {
