@@ -60,11 +60,11 @@ function updatePlayButton() {
 
 // ---------- match ----------
 
-function renderPips(el: HTMLElement, s: MatchState) {
+function renderPips(el: HTMLElement, { totalRounds, rounds }: Pick<MatchState, "rounds" | "totalRounds">) {
   el.replaceChildren();
-  for (let i = 0; i < s.totalRounds; i++) {
+  for (let i = 0; i < totalRounds; i++) {
     const p = document.createElement("span");
-    const w = s.rounds[i];
+    const w = rounds[i];
     p.className = `pip${w === "H" ? " h" : w === "A" ? " a" : ""}`;
     el.append(p);
   }
@@ -75,10 +75,15 @@ function updateClickOverlay() {
   clickOverlay.hidden = !playing || document.pointerLockElement === hostCanvas;
 }
 
+// Inference timings change several times a second. Only redraw the HUD on a round change.
+let displayedRounds: MatchState["rounds"] | undefined;
 function onState(s: MatchState) {
-  hudHumanScore.textContent = String(s.humanWins);
-  hudAiScore.textContent = String(s.aiWins);
-  renderPips(pips, s);
+  if (displayedRounds !== s.rounds) {
+    displayedRounds = s.rounds;
+    hudHumanScore.textContent = String(s.humanWins);
+    hudAiScore.textContent = String(s.aiWins);
+    renderPips(pips, s);
+  }
   if (s.phase === "loading") loadingText.textContent = s.statusText;
   loadingOverlay.hidden = s.phase !== "loading";
   updateClickOverlay();
@@ -139,6 +144,8 @@ async function startMatch() {
   game.hidden = false; // before the engine starts: it sizes its canvas from the stage on screen
   hudHumanScore.textContent = "0";
   hudAiScore.textContent = "0";
+  displayedRounds = undefined;
+  renderPips(pips, { totalRounds: TOTAL_ROUNDS, rounds: [] });
   loadingText.textContent = "Loading";
   progressFill.style.width = "0%";
   loadingOverlay.hidden = false;

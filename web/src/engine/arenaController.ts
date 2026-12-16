@@ -324,6 +324,7 @@ export class ArenaController {
       "mp_respawn_immunitytime 0",
       "mp_item_staytime 0",
       "mp_roundtime 0.75",
+      "mp_roundover 1", // aim_map has no objective. Draw on timeout instead of waiting forever.
       "mp_buytime 0",
       "mp_infinite_ammo 2",
       "mp_auto_reload_weapons 1",
