@@ -19,18 +19,24 @@ export async function loadGameAssets(
   if (cachedFiles) return cachedFiles;
 
   let zipBuf: ArrayBuffer | null = null;
-  if ("caches" in window) {
-    const cache = await caches.open(CACHE_NAME);
-    const hit = await cache.match(ASSETS_URL);
-    signal?.throwIfAborted();
-    if (hit) {
-      onProgress?.("Loading cached aim_map assets...", 60);
-      zipBuf = await hit.arrayBuffer();
-    }
+  let cache: Cache | undefined;
+  let hit: Response | undefined;
+  try {
+    cache = await window.caches?.open(CACHE_NAME);
+    hit = await cache?.match(ASSETS_URL);
+  } catch {
+    // A browser can expose Cache Storage while denying access to it.
+    cache = undefined;
+  }
+  signal?.throwIfAborted();
+  if (hit) {
+    onProgress?.("Loading cached aim_map assets...", 60);
+    zipBuf = await hit.arrayBuffer().catch(() => null);
   }
 
   if (!zipBuf) {
-    onProgress?.("Downloading aim_map assets (first visit only)...", 5);
+    signal?.throwIfAborted();
+    onProgress?.("Downloading aim_map assets...", 5);
     const resp = await fetch(ASSETS_URL, { signal });
     if (!resp.ok) throw new Error(`Failed to fetch game assets (${resp.status})`);
     const total = Number(resp.headers.get("content-length") || 0);
@@ -58,22 +64,14 @@ export async function loadGameAssets(
         off += c.length;
       }
       zipBuf = merged.buffer;
-      if ("caches" in window) {
-        const cache = await caches.open(CACHE_NAME);
-        await cache.put(
-          ASSETS_URL,
-          new Response(merged, { headers: { "Content-Type": "application/zip" } })
-        );
-      }
     } else {
       zipBuf = await resp.arrayBuffer();
-      if ("caches" in window) {
-        const cache = await caches.open(CACHE_NAME);
-        await cache.put(
-          ASSETS_URL,
-          new Response(zipBuf.slice(0), { headers: { "Content-Type": "application/zip" } })
-        );
-      }
+    }
+    signal?.throwIfAborted();
+    try {
+      await cache?.put(ASSETS_URL, new Response(zipBuf, { headers: { "Content-Type": "application/zip" } }));
+    } catch {
+      // A full cache doesn't invalidate the bytes already downloaded.
     }
   }
 
